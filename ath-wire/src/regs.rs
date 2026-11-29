@@ -30,13 +30,13 @@ pub const AR_SREV_REVISION2_SHIFT: u32 = 8;
 
 /// `AR_SREV_VERSION_5416_PCIE` (`reg.h:774`) — AR5418 (PCIe).
 pub const SREV_VERSION_5416_PCIE: u16 = 0xC;
-/// `AR_SREV_VERSION_5416_PCI` (`reg.h:776`) — AR5416 PCI sibling.
+/// `AR_SREV_VERSION_5416_PCI` (`reg.h:773`) — AR5416 PCI sibling.
 pub const SREV_VERSION_5416_PCI: u16 = 0xD;
-/// `AR_SREV_REVISION_5416_10` (`reg.h:777`).
+/// `AR_SREV_REVISION_5416_10` (`reg.h:775`).
 pub const SREV_REVISION_5416_10: u8 = 0;
-/// `AR_SREV_REVISION_5416_20` (`reg.h:778`).
+/// `AR_SREV_REVISION_5416_20` (`reg.h:776`).
 pub const SREV_REVISION_5416_20: u8 = 1;
-/// `AR_SREV_REVISION_5416_22` (`reg.h:779`).
+/// `AR_SREV_REVISION_5416_22` (`reg.h:777`).
 pub const SREV_REVISION_5416_22: u8 = 2;
 
 /// `AR_RC` (`reg.h:697`) — host-bridge control.
@@ -48,15 +48,15 @@ pub const AR_RC_HOSTIF: u32 = 0x0000_0100;
 
 /// `AR_RTC_RC` (`reg.h:1342`) — reset-control state.
 pub const AR_RTC_RC: u32 = 0x7000;
-/// `AR_RTC_RC_M` (`reg.h:1343`) — reset bits being applied.
+/// `AR_RTC_RC_M` (`reg.h:1344`) — reset bits being applied.
 pub const AR_RTC_RC_M: u32 = 0x0000_0003;
-/// `AR_RTC_RC_MAC_WARM` (`reg.h:1344`).
+/// `AR_RTC_RC_MAC_WARM` (`reg.h:1345`).
 pub const AR_RTC_RC_MAC_WARM: u32 = 0x0000_0001;
-/// `AR_RTC_RC_MAC_COLD` (`reg.h:1345`).
+/// `AR_RTC_RC_MAC_COLD` (`reg.h:1346`).
 pub const AR_RTC_RC_MAC_COLD: u32 = 0x0000_0002;
-/// `AR_RTC_RC_COLD_RESET` (`reg.h:1346`).
+/// `AR_RTC_RC_COLD_RESET` (`reg.h:1347`).
 pub const AR_RTC_RC_COLD_RESET: u32 = 0x0000_0004;
-/// `AR_RTC_RC_WARM_RESET` (`reg.h:1347`).
+/// `AR_RTC_RC_WARM_RESET` (`reg.h:1348`).
 pub const AR_RTC_RC_WARM_RESET: u32 = 0x0000_0008;
 
 /// `AR_RTC_RESET` (`reg.h:1381`).
@@ -125,15 +125,253 @@ pub const AR_EEPROM_DEF_START: u16 = 0x100;
 /// `AR5416_EEPROM_MAX` (`eeprom.h:69`).
 pub const AR_EEPROM_MAX: u16 = 0xAE0;
 /// `SIZE_EEPROM_DEF` = `sizeof(ar5416_eeprom_def)/2` (`eeprom_def.c:95`),
-/// 3261 packed bytes / 2 = 1630 words. Cap for checksum length clamping
+/// 3256 packed bytes / 2 = 1628 words. Cap for checksum length clamping
 /// (`eeprom_def.c:281`).
-pub const DEF_EEPROM_WORDS_MAX: u16 = 1630;
+pub const DEF_EEPROM_WORDS_MAX: u16 = 1628;
 /// `AH_TIME_QUANTUM` (`hw.h:179`) — 10 µs poll step.
 pub const AH_TIME_QUANTUM_US: u32 = 10;
 /// `AH_WAIT_TIMEOUT` (`hw.h:177`) — 100 ms default deadline.
 pub const AH_WAIT_TIMEOUT_US: u32 = 100_000;
 /// `POWER_UP_TIME` (`hw.h:181`) — RTC wake deadline, 10 ms.
 pub const POWER_UP_TIME_US: u32 = 10_000;
+
+// ---------------------------------------------------------------------------
+// F2 RX path. All values from Linux v6.6 `ath9k/reg.h`, `ath9k/mac.h` and
+// `ath9k/ar9002_mac.c`; line numbers are exact for the pinned files.
+// ---------------------------------------------------------------------------
+
+/// `AR_CR` (`reg.h:22`) — MAC control/status.
+pub const AR_CR: u32 = 0x0008;
+/// `AR_CR_RXE` for pre-9300 MACs (`reg.h:23`; AR5416 value is `0x4`).
+pub const AR_CR_RXE: u32 = 0x0000_0004;
+/// `AR_CR_RXD` (`reg.h:24`) — writing this disables RX; the MAC clears
+/// `AR_CR_RXE` itself (`ath9k_hw_stopdmarecv`, `mac.c:706-712`).
+pub const AR_CR_RXD: u32 = 0x0000_0020;
+/// `AR_RXDP` (`reg.h:27`) — RX descriptor pointer.
+pub const AR_RXDP: u32 = 0x000C;
+/// `AR_RXCFG` (`reg.h:99`).
+pub const AR_RXCFG: u32 = 0x0034;
+/// `AR_RXCFG_ZLFDMA` (`reg.h:101`) — cleared by
+/// `ath9k_hw_setrxfilter` when no PHY-error filter is requested
+/// (`hw.c:2899-2910`).
+pub const AR_RXCFG_ZLFDMA: u32 = 0x0000_0010;
+/// `AR_RXCFG_DMASZ_MASK` (`reg.h:102`).
+pub const AR_RXCFG_DMASZ_MASK: u32 = 0x0000_0007;
+/// `AR_RXCFG_DMASZ_128B` (`reg.h:108`) — value programmed by
+/// `ath9k_hw_set_dma` (`hw.c:1192`).
+pub const AR_RXCFG_DMASZ_128B: u32 = 5;
+/// `AR_PHY_ERR` (`reg.h:1816`) — written to zero by
+/// `ath9k_hw_setrxfilter` when `ATH9K_RX_FILTER_PHYERR` is not requested
+/// (`hw.c:2896-2902`).
+pub const AR_PHY_ERR: u32 = 0x810C;
+/// `AR_RX_FILTER` (`reg.h:1675`) — PCU receive filter.
+pub const AR_RX_FILTER: u32 = 0x803C;
+/// `ATH9K_RX_FILTER_UCAST` (`mac.h:643`).
+pub const AR_RX_FILTER_UCAST: u32 = 0x0000_0001;
+/// `ATH9K_RX_FILTER_MCAST` (`mac.h:644`).
+pub const AR_RX_FILTER_MCAST: u32 = 0x0000_0002;
+/// `ATH9K_RX_FILTER_BCAST` (`mac.h:645`).
+pub const AR_RX_FILTER_BCAST: u32 = 0x0000_0004;
+/// `ATH9K_RX_FILTER_CONTROL` (`mac.h:646`).
+pub const AR_RX_FILTER_CONTROL: u32 = 0x0000_0008;
+/// `ATH9K_RX_FILTER_BEACON` (`mac.h:647`).
+pub const AR_RX_FILTER_BEACON: u32 = 0x0000_0010;
+/// `ATH9K_RX_FILTER_PROBEREQ` (`mac.h:649`).
+pub const AR_RX_FILTER_PROBEREQ: u32 = 0x0000_0080;
+/// `ATH9K_RX_FILTER_PHYERR` (`mac.h:650`).
+pub const AR_RX_FILTER_PHYERR: u32 = 0x0000_0100;
+/// `AR_DIAG_SW` (`reg.h:1689`) — MAC diagnostic switches.
+pub const AR_DIAG_SW: u32 = 0x8048;
+/// `AR_DIAG_RX_DIS` (`reg.h:1695`) — block the RX block.
+pub const AR_DIAG_RX_DIS: u32 = 0x0000_0020;
+/// `AR_DIAG_RX_ABORT` (`reg.h:1711`) — force an RX abort.
+pub const AR_DIAG_RX_ABORT: u32 = 0x0200_0000;
+/// `AR_OBS_BUS_1` (`reg.h:1745`) — MAC observation bus.
+pub const AR_OBS_BUS_1: u32 = 0x806C;
+/// `AR_OBS_BUS_1_RX_STATE` (`reg.h:1760`).
+pub const AR_OBS_BUS_1_RX_STATE: u32 = 0x01F0_0000;
+/// `AR_OBS_BUS_1_RX_STATE_S` (`reg.h:1761`).
+pub const AR_OBS_BUS_1_RX_STATE_S: u32 = 20;
+/// `AR_MACMISC` (`reg.h:128`) — MAC miscellaneous register.
+pub const AR_MACMISC: u32 = 0x0058;
+/// `AR_MACMISC_DMA_OBS_LINE_8` (`reg.h:140`) — DMA observation bus line.
+pub const AR_MACMISC_DMA_OBS_LINE_8: u32 = 8;
+/// `AR_MACMISC_DMA_OBS_S` (`reg.h:131`) — shift of the DMA observation line.
+pub const AR_MACMISC_DMA_OBS_S: u32 = 5;
+/// `AR_MACMISC_MISC_OBS_BUS_1` (`reg.h:147`) — MAC observation bus 1.
+pub const AR_MACMISC_MISC_OBS_BUS_1: u32 = 1;
+/// `AR_MACMISC_MISC_OBS_BUS_MSB_S` (`reg.h:146`) — shift of the MAC
+/// observation bus selector.
+pub const AR_MACMISC_MISC_OBS_BUS_MSB_S: u32 = 15;
+/// Value `ath9k_hw_stopdmarecv` writes to `AR_MACMISC` to enable access to
+/// the DMA and MAC observation buses (`mac.c:700-704`).
+pub const AR_MACMISC_OBS_ENABLE: u32 = (AR_MACMISC_DMA_OBS_LINE_8 << AR_MACMISC_DMA_OBS_S)
+    | (AR_MACMISC_MISC_OBS_BUS_1 << AR_MACMISC_MISC_OBS_BUS_MSB_S);
+
+/// `AR_RxIntrReq` (`mac.h:519`) — request an interrupt for this descriptor.
+/// F2 polls, so the ring leaves it clear.
+pub const AR_RX_INTR_REQ: u32 = 0x0000_2000;
+/// `AR_BufLen` (`ar9002_mac.c:20`) — RX buffer length field in `ds_ctl1`
+/// (`ath9k_hw_setuprxdesc`, `ar9002_mac.c:406-417`).
+pub const AR_BUF_LEN: u32 = 0x0000_0FFF;
+
+/// RX descriptor word indices for the AR5416 non-EDMA layout
+/// (`struct ar5416_desc`, `mac.h:276-305`): four control words then nine
+/// receive-status words.
+pub const RX_DESC_LINK: usize = 0;
+/// `ds_data` — packet buffer physical address (`mac.h:278`).
+pub const RX_DESC_DATA: usize = 1;
+/// `ds_ctl0` (`mac.h:279`).
+pub const RX_DESC_CTL0: usize = 2;
+/// `ds_ctl1` — buffer length / `AR_RxIntrReq` (`mac.h:280`).
+pub const RX_DESC_CTL1: usize = 3;
+/// `u.rx.status0` (`mac.h:293`) — rate and antenna RSSIs.
+pub const RX_STATUS0: usize = 4;
+/// `u.rx.status1` (`mac.h:294`) — `AR_DataLen` and `AR_RxMore`.
+pub const RX_STATUS1: usize = 5;
+/// `u.rx.status2` (`mac.h:295`) — 32-bit receive timestamp.
+pub const RX_STATUS2: usize = 6;
+/// `u.rx.status3` (`mac.h:296`) — antenna, GI and 20/40 flags.
+pub const RX_STATUS3: usize = 7;
+/// `u.rx.status4` (`mac.h:297`) — antenna 1 RSSIs and combined RSSI.
+pub const RX_STATUS4: usize = 8;
+/// `u.rx.status8` (`mac.h:301`) — `AR_RxDone` and error flags.
+pub const RX_STATUS8: usize = 12;
+
+/// `AR_DataLen` (`mac.h:532`) — received frame length, FCS included.
+pub const AR_DATA_LEN: u32 = 0x0000_0FFF;
+/// `AR_RxMore` (`mac.h:533`) — more fragments follow.
+pub const AR_RX_MORE: u32 = 0x0000_1000;
+/// `AR_RxRate` (`mac.h:528`) — rate index in bits 24..31 of status0.
+pub const AR_RX_RATE: u32 = 0xFF00_0000;
+/// `AR_RxRate_S` (`mac.h:529`).
+pub const AR_RX_RATE_S: u32 = 24;
+/// Rate indexes above this are invalid: only MCS16 is supported
+/// (`ath9k_hw_rxprocdesc`, `mac.c:620-622`).
+pub const AR_RX_RATE_INVALID: u8 = 0x90;
+/// `AR_RxRSSICombined` (`mac.h:555`) — combined RSSI in bits 24..31 of
+/// status4.
+pub const AR_RX_RSSI_COMBINED: u32 = 0xFF00_0000;
+/// `AR_RxRSSICombined_S` (`mac.h:556`).
+pub const AR_RX_RSSI_COMBINED_S: u32 = 24;
+/// `AR_RxDone` (`mac.h:562`) — descriptor complete.
+pub const AR_RX_DONE: u32 = 0x0000_0001;
+/// `AR_RxFrameOK` (`mac.h:563`) — frame passed CRC/decrypt checks.
+pub const AR_RX_FRAME_OK: u32 = 0x0000_0002;
+/// `AR_CRCErr` (`mac.h:564`).
+pub const AR_RX_CRC_ERR: u32 = 0x0000_0004;
+/// `AR_DecryptCRCErr` (`mac.h:565`).
+pub const AR_RX_DECRYPT_CRC_ERR: u32 = 0x0000_0008;
+/// `AR_PHYErr` (`mac.h:566`).
+pub const AR_RX_PHY_ERR: u32 = 0x0000_0010;
+/// `AR_MichaelErr` (`mac.h:567`).
+pub const AR_RX_MICHAEL_ERR: u32 = 0x0000_0020;
+/// `AR_PreDelimCRCErr` (`mac.h:568`).
+pub const AR_RX_PRE_DELIM_CRC_ERR: u32 = 0x0000_0040;
+/// `AR_PostDelimCRCErr` (`mac.h:577`).
+pub const AR_RX_POST_DELIM_CRC_ERR: u32 = 0x0004_0000;
+/// `AR_KeyMiss` (`mac.h:581`).
+pub const AR_RX_KEY_MISS: u32 = 0x8000_0000;
+/// `ATH9K_RSSI_BAD` (`hw.h:74`) — RSSI value used when the hardware could
+/// not measure the signal (`mac.c:544-551`).
+pub const ATH9K_RSSI_BAD: i8 = -128;
+/// Mask of status8 bits that make a frame unusable (`mac.h:562-581`).
+pub const AR_RX_ERRORS: u32 = AR_RX_CRC_ERR
+    | AR_RX_DECRYPT_CRC_ERR
+    | AR_RX_PHY_ERR
+    | AR_RX_MICHAEL_ERR
+    | AR_RX_PRE_DELIM_CRC_ERR
+    | AR_RX_KEY_MISS;
+
+// ---------------------------------------------------------------------------
+// F2 PHY path. Values from Linux v6.6 ath9k `phy.h`, `ar9002_phy.h`,
+// `reg.h` and `hw.h`.
+// ---------------------------------------------------------------------------
+
+/// `AR_PHY_BASE` (`phy.h:24`) — base of the PHY register window.
+pub const AR_PHY_BASE: u32 = 0x9800;
+
+/// `AR_PHY(n)` (`phy.h:25`) — PHY register `n` (word index).
+pub const fn phy_reg(n: u32) -> u32 {
+    AR_PHY_BASE + (n << 2)
+}
+
+/// `AR_PHY_TURBO` (`ar9002_phy.h:23`).
+pub const AR_PHY_TURBO: u32 = 0x9804;
+/// `AR_PHY_FC_DYN2040_EN` (`ar9002_phy.h:26`).
+pub const AR_PHY_FC_DYN2040_EN: u32 = 0x0000_0004;
+/// `AR_PHY_FC_DYN2040_PRI_CH` (`ar9002_phy.h:28`).
+pub const AR_PHY_FC_DYN2040_PRI_CH: u32 = 0x0000_0010;
+/// `AR_PHY_FC_HT_EN` (`ar9002_phy.h:31`).
+pub const AR_PHY_FC_HT_EN: u32 = 0x0000_0040;
+/// `AR_PHY_FC_SHORT_GI_40` (`ar9002_phy.h:32`).
+pub const AR_PHY_FC_SHORT_GI_40: u32 = 0x0000_0080;
+/// `AR_PHY_FC_WALSH` (`ar9002_phy.h:33`).
+pub const AR_PHY_FC_WALSH: u32 = 0x0000_0100;
+/// `AR_PHY_FC_SINGLE_HT_LTF1` (`ar9002_phy.h:34`).
+pub const AR_PHY_FC_SINGLE_HT_LTF1: u32 = 0x0000_0200;
+/// `AR_PHY_ACTIVE` (`ar9002_phy.h:50`).
+pub const AR_PHY_ACTIVE: u32 = 0x981C;
+/// `AR_PHY_ACTIVE_EN` (`ar9002_phy.h:51`).
+pub const AR_PHY_ACTIVE_EN: u32 = 0x0000_0001;
+/// `AR_PHY_ADC_SERIAL_CTL` (`ar9002_phy.h:75`).
+pub const AR_PHY_ADC_SERIAL_CTL: u32 = 0x9830;
+/// `AR_PHY_SEL_INTERNAL_ADDAC` (`ar9002_phy.h:76`).
+pub const AR_PHY_SEL_INTERNAL_ADDAC: u32 = 0x0000_0000;
+/// `AR_PHY_SEL_EXTERNAL_RADIO` (`ar9002_phy.h:77`).
+pub const AR_PHY_SEL_EXTERNAL_RADIO: u32 = 0x0000_0001;
+/// `AR_PHY_RX_DELAY` (`ar9002_phy.h:186`).
+pub const AR_PHY_RX_DELAY: u32 = 0x9914;
+/// `AR_PHY_RX_DELAY_DELAY` (`ar9002_phy.h:188`).
+pub const AR_PHY_RX_DELAY_DELAY: u32 = 0x0000_3FFF;
+/// `AR_PHY_RX_CHAINMASK` (`ar9002_phy.h:304`).
+pub const AR_PHY_RX_CHAINMASK: u32 = 0x99A4;
+/// `AR_PHY_CCK_TX_CTRL` (`ar9002_phy.h:413`).
+pub const AR_PHY_CCK_TX_CTRL: u32 = 0xA204;
+/// `AR_PHY_CCK_TX_CTRL_JAPAN` (`ar9002_phy.h:414`).
+pub const AR_PHY_CCK_TX_CTRL_JAPAN: u32 = 0x0000_0010;
+/// `AR_PHY_ANALOG_SWAP` (`ar9002_phy.h:540`).
+pub const AR_PHY_ANALOG_SWAP: u32 = 0xA268;
+/// `AR_PHY_SWAP_ALT_CHAIN` (`ar9002_phy.h:541`).
+pub const AR_PHY_SWAP_ALT_CHAIN: u32 = 0x0000_0040;
+/// `AR_PHY_CAL_CHAINMASK` (`ar9002_phy.h:563`).
+pub const AR_PHY_CAL_CHAINMASK: u32 = 0xA39C;
+/// `AR_PHY_MODE` (`ar9002_phy.h:401`).
+pub const AR_PHY_MODE: u32 = 0xA200;
+/// `AR_PHY_MODE_OFDM` (`ar9002_phy.h:410`).
+pub const AR_PHY_MODE_OFDM: u32 = 0x00;
+/// `AR_PHY_MODE_DYNAMIC` (`ar9002_phy.h:406`).
+pub const AR_PHY_MODE_DYNAMIC: u32 = 0x04;
+/// `AR_PHY_MODE_RF2GHZ` (`ar9002_phy.h:407`).
+pub const AR_PHY_MODE_RF2GHZ: u32 = 0x02;
+/// `AR_PHY_MODE_RF5GHZ` (`ar9002_phy.h:408`).
+pub const AR_PHY_MODE_RF5GHZ: u32 = 0x00;
+/// `AR9002_PHY_AGC_CONTROL` (`reg.h:2115`) — the AR5416 AGC control register.
+pub const AR9002_PHY_AGC_CONTROL: u32 = 0x9860;
+/// `AR_PHY_AGC_CONTROL_CAL` (`reg.h:2118`) — start the offset calibration.
+pub const AR_PHY_AGC_CONTROL_CAL: u32 = 0x0000_0001;
+/// `AR_SELFGEN_MASK` (`reg.h:2033`).
+pub const AR_SELFGEN_MASK: u32 = 0x832C;
+/// `AR_2040_MODE` (`reg.h:2027`).
+pub const AR_2040_MODE: u32 = 0x8318;
+/// `AR_2040_JOINED_RX_CLEAR` (`reg.h:2028`).
+pub const AR_2040_JOINED_RX_CLEAR: u32 = 0x0000_0001;
+/// `AR_GTXTO` (`reg.h:160`).
+pub const AR_GTXTO: u32 = 0x0064;
+/// `AR_GTXTO_TIMEOUT_LIMIT_S` (`reg.h:163`).
+pub const AR_GTXTO_TIMEOUT_LIMIT_S: u32 = 16;
+/// `AR_CST` (`reg.h:171`).
+pub const AR_CST: u32 = 0x006C;
+/// `AR_CST_TIMEOUT_LIMIT_S` (`reg.h:174`).
+pub const AR_CST_TIMEOUT_LIMIT_S: u32 = 16;
+/// `BASE_ACTIVATE_DELAY` (`hw.h:164`) — microseconds added to the synth
+/// delay after `AR_PHY_ACTIVE` (`ar9002_phy.h:50`) is enabled
+/// (`hw.c:97-108`).
+pub const BASE_ACTIVATE_DELAY_US: u32 = 100;
+
+/// `AR5416_EEP_MINOR_VER_2` (`eeprom.h:137`) — first revision with per-band
+/// OB/DB calibration (`ar5008_phy.c:549`).
+pub const AR5416_EEP_MINOR_VER_2: u16 = 2;
 
 /// Decoded SREV identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +390,15 @@ impl MacRevision {
     /// True for the AR5416 family (`AR_SREV_5416`, `reg.h:831`).
     pub const fn is_5416(self) -> bool {
         matches!(self.version, SREV_VERSION_5416_PCIE | SREV_VERSION_5416_PCI)
+    }
+
+    /// `AR_SREV_5416_22_OR_LATER` (`reg.h:832-835`): an AR5416 whose hardware
+    /// revision is 2.2 or later.
+    ///
+    /// This is the *hardware* revision from `AR_SREV`, not the EEPROM version.
+    /// It selects the unmodified ADDAC table (`ar9002_hw.c:81-97`).
+    pub const fn is_5416_22_or_later(self) -> bool {
+        self.is_5416() && self.revision >= SREV_REVISION_5416_22
     }
 }
 

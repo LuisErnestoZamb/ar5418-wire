@@ -1,15 +1,22 @@
 //! Host-test mocks for the platform traits and a synthetic def-EEPROM image.
 
+use std::collections::BTreeMap;
 use std::vec;
 use std::vec::Vec;
 
-use crate::eeprom::BASE_HEADER_WORDS;
-use crate::platform::{Delay, Mmio, PciConfig};
-use crate::regs::{
-    AR_EEPROM_DEF_START, AR_EEPROM_MAGIC, AR_EEPROM_OFFSET, AR_EEPROM_S, AR_EEPROM_STATUS_DATA,
-    AR_EEPROM_STATUS_DATA_ABSENT_ACCESS, AR_EEPROM_STATUS_DATA_BUSY, AR_INTR_SYNC_CAUSE,
-    AR_PHY_CHIP_ID, AR_RC, AR_RTC_RC, AR_RTC_RESET, AR_RTC_STATUS, AR_SREV, AR_STA_ID1,
+use crate::eeprom::{
+    BASE_HEADER_WORDS, DEF_MODAL_2G_WORD, DEF_MODAL_5G_WORD, MODAL_DB_WORD, MODAL_OB_WORD,
 };
+use crate::platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
+use crate::regs::{
+    AR_CR, AR_CR_RXD, AR_CR_RXE, AR_DIAG_SW, AR_EEPROM_DEF_START, AR_EEPROM_MAGIC, AR_EEPROM_MAX,
+    AR_EEPROM_OFFSET, AR_EEPROM_S, AR_EEPROM_STATUS_DATA, AR_EEPROM_STATUS_DATA_ABSENT_ACCESS,
+    AR_EEPROM_STATUS_DATA_BUSY, AR_INTR_SYNC_CAUSE, AR_OBS_BUS_1, AR_PHY_AGC_CONTROL_CAL,
+    AR_PHY_CHIP_ID, AR_PHY_ERR, AR_RC, AR_RTC_RC, AR_RTC_RESET, AR_RTC_STATUS, AR_RX_DONE,
+    AR_RX_FILTER, AR_RX_FRAME_OK, AR_RX_RATE_S, AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXDP, AR_SREV,
+    AR_STA_ID1, AR9002_PHY_AGC_CONTROL, RX_STATUS0, RX_STATUS1, RX_STATUS2, RX_STATUS4, RX_STATUS8,
+};
+use crate::rx::{RX_DESC_BYTES, RX_DESC_WORDS, RX_FCS_LEN};
 
 /// Delay sink that only records elapsed microseconds.
 #[derive(Debug, Default, Clone, Copy)]
@@ -68,7 +75,8 @@ impl PciConfig for MockPci {
     }
 }
 
-/// MMIO mock: SREV, RTC reset state, and a synthetic EEPROM window.
+/// MMIO mock: SREV, RTC reset state, MAC RX registers and a synthetic EEPROM
+/// window.
 #[derive(Debug, Clone)]
 pub struct MockMmio {
     pub srev: u32,
@@ -81,6 +89,20 @@ pub struct MockMmio {
     pub status: u32,
     pub absent: bool,
     pub busy_forever: bool,
+    pub rxdp: u32,
+    pub rxcfg: u32,
+    pub rx_filter: u32,
+    pub cr: u32,
+    pub diag_sw: u32,
+    pub obs_bus_1: u32,
+    pub phy_err: u32,
+    /// Every MMIO write, in order, as `(offset, value)`.
+    pub write_log: Vec<(u32, u32)>,
+    /// Registers the mock does not model explicitly.
+    pub regs: BTreeMap<u32, u32>,
+    /// When true the AGC offset calibration never completes, so the bounded
+    /// wait in the PHY calibration expires.
+    pub agc_cal_stuck: bool,
 }
 
 impl MockMmio {
@@ -95,7 +117,33 @@ impl MockMmio {
             status: 0,
             absent: false,
             busy_forever: false,
+            rxdp: 0,
+            rxcfg: 0,
+            rx_filter: 0,
+            cr: 0,
+            diag_sw: 0,
+            obs_bus_1: 0,
+            phy_err: 0,
+            write_log: Vec::new(),
+            regs: BTreeMap::new(),
+            agc_cal_stuck: false,
         }
+    }
+
+    /// Every MMIO write performed so far, in order.
+    pub fn writes(&self) -> &[(u32, u32)] {
+        &self.write_log
+    }
+
+    /// Force a register value the mock does not model explicitly.
+    pub fn set_reg(&mut self, offset: u32, value: u32) {
+        self.regs.insert(offset, value);
+    }
+}
+
+impl Default for MockMmio {
+    fn default() -> Self {
+        MockMmio::with_eeprom(Vec::new())
     }
 }
 
@@ -115,8 +163,21 @@ impl Mmio for MockMmio {
             AR_INTR_SYNC_CAUSE => 0,
             AR_STA_ID1 => 0,
             AR_RC => 0,
+            AR_RXDP => self.rxdp,
+            AR_RXCFG => self.rxcfg,
+            AR_RX_FILTER => self.rx_filter,
+            AR_CR => self.cr,
+            AR_DIAG_SW => self.diag_sw,
+            AR_OBS_BUS_1 => self.obs_bus_1,
+            AR_PHY_ERR => self.phy_err,
             AR_EEPROM_STATUS_DATA => self.status,
-            _ if offset >= AR_EEPROM_OFFSET => {
+            // The EEPROM window is `AR_EEPROM_OFFSET` plus the word index
+            // scaled by `AR_EEPROM_S`; the AR5416 def image is at most
+            // `AR5416_EEPROM_MAX` words long, so the window ends before the
+            // PHY registers at `0x9800`.
+            _ if offset >= AR_EEPROM_OFFSET
+                && offset < AR_EEPROM_OFFSET + (u32::from(AR_EEPROM_MAX) << AR_EEPROM_S) =>
+            {
                 if self.busy_forever {
                     self.status = AR_EEPROM_STATUS_DATA_BUSY;
                     return self.status;
@@ -130,15 +191,41 @@ impl Mmio for MockMmio {
                 self.status = value as u32;
                 self.status
             }
-            _ => 0,
+            _ => self.regs.get(&offset).copied().unwrap_or(0),
         }
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
+        self.write_log.push((offset, value));
         match offset {
             AR_RTC_RESET => self.rtc_reset = value & 1 != 0,
             AR_RTC_RC => self.rtc_rc = value,
-            _ => {}
+            AR_RXDP => self.rxdp = value,
+            AR_RXCFG => self.rxcfg = value,
+            AR_RX_FILTER => self.rx_filter = value,
+            AR_DIAG_SW => self.diag_sw = value,
+            AR_OBS_BUS_1 => self.obs_bus_1 = value,
+            AR_PHY_ERR => self.phy_err = value,
+            // `AR_CR` is write-1-to-act: `AR_CR_RXE` enables RX and
+            // `AR_CR_RXD` makes the MAC clear `AR_CR_RXE` (`reg.h:23-24`,
+            // `mac.c:706-712`).
+            AR_CR => {
+                if value & AR_CR_RXD != 0 {
+                    self.cr &= !AR_CR_RXE;
+                } else if value & AR_CR_RXE != 0 {
+                    self.cr |= AR_CR_RXE;
+                }
+            }
+            _ => {
+                // The hardware clears the AGC calibration request by itself
+                // (`ar9002_calib.c:869-872`); the mock only keeps it set when
+                // the test asks for a timeout.
+                if offset == AR9002_PHY_AGC_CONTROL && !self.agc_cal_stuck {
+                    self.regs.insert(offset, value & !AR_PHY_AGC_CONTROL_CAL);
+                } else {
+                    self.regs.insert(offset, value);
+                }
+            }
         }
     }
 }
@@ -166,5 +253,120 @@ pub fn sample_eeprom() -> Vec<u16> {
         sum ^= *word;
     }
     words[base + 1] = sum ^ 0xFFFF;
+
+    // Modal headers (`eeprom.h:568-571`): the base header and the 64 bytes
+    // of `custData` precede them. `ob` is byte 47 and `db` byte 48 of each
+    // modal header (`eeprom.h:358-359`).
+    let modal_5g = base + DEF_MODAL_5G_WORD as usize;
+    words[modal_5g + MODAL_OB_WORD as usize] = 0x1100;
+    words[modal_5g + MODAL_DB_WORD as usize] = 0x0022;
+    let modal_2g = base + DEF_MODAL_2G_WORD as usize;
+    words[modal_2g + MODAL_OB_WORD as usize] = 0x3300;
+    words[modal_2g + MODAL_DB_WORD as usize] = 0x0044;
+
     words
+}
+
+/// Host-side stand-in for the kernel's RX DMA memory.
+///
+/// Descriptors live at `desc_base + slot * 96`, buffers at
+/// `buf_base + slot * buf_len`. The mock does not emulate cache coherency:
+/// it counts the ownership barriers so tests can assert they happen.
+#[derive(Debug, Clone)]
+pub struct MockDma {
+    buf_len: usize,
+    desc_base: u64,
+    buf_base: u64,
+    descs: Vec<u32>,
+    bufs: Vec<Vec<u8>>,
+    /// When true, every `read_buf` returns one byte less than requested.
+    pub short_read: bool,
+    pub to_device_syncs: u32,
+    pub from_device_syncs: u32,
+}
+
+impl MockDma {
+    pub fn new(entries: usize, buf_len: usize) -> Self {
+        MockDma::with_bases(entries, buf_len, 0x1000, 0x2000_0000)
+    }
+
+    pub fn with_bases(entries: usize, buf_len: usize, desc_base: u64, buf_base: u64) -> Self {
+        MockDma {
+            buf_len,
+            desc_base,
+            buf_base,
+            descs: vec![0u32; entries * RX_DESC_WORDS],
+            bufs: vec![vec![0u8; buf_len]; entries],
+            short_read: false,
+            to_device_syncs: 0,
+            from_device_syncs: 0,
+        }
+    }
+
+    /// Descriptor word as currently stored (including device-written status).
+    pub fn desc_word(&self, slot: usize, word: usize) -> u32 {
+        self.descs[slot * RX_DESC_WORDS + word]
+    }
+
+    /// Overwrite one descriptor word, as the device would.
+    pub fn set_status(&mut self, slot: usize, word: usize, value: u32) {
+        self.descs[slot * RX_DESC_WORDS + word] = value;
+    }
+
+    /// Mark `slot` complete with a received frame. `rssi_raw` is the raw
+    /// `AR_RxRSSICombined` byte, `tsf` the 32-bit timestamp.
+    pub fn inject_frame(&mut self, slot: usize, payload: &[u8], rate: u8, rssi_raw: u8, tsf: u32) {
+        assert!(payload.len() + RX_FCS_LEN <= self.buf_len);
+        self.bufs[slot][..payload.len()].copy_from_slice(payload);
+        self.set_status(slot, RX_STATUS0, u32::from(rate) << AR_RX_RATE_S);
+        self.set_status(slot, RX_STATUS1, (payload.len() + RX_FCS_LEN) as u32);
+        self.set_status(slot, RX_STATUS2, tsf);
+        self.set_status(
+            slot,
+            RX_STATUS4,
+            u32::from(rssi_raw) << AR_RX_RSSI_COMBINED_S,
+        );
+        self.set_status(slot, RX_STATUS8, AR_RX_DONE | AR_RX_FRAME_OK);
+    }
+}
+
+impl RxDma for MockDma {
+    fn desc_phys(&self, slot: usize) -> u64 {
+        self.desc_base + (slot * RX_DESC_BYTES) as u64
+    }
+
+    fn buf_phys(&self, slot: usize) -> u64 {
+        self.buf_base + (slot * self.buf_len) as u64
+    }
+
+    fn buf_len(&self) -> usize {
+        self.buf_len
+    }
+
+    fn read_desc(&mut self, slot: usize, word: usize) -> u32 {
+        self.descs[slot * RX_DESC_WORDS + word]
+    }
+
+    fn write_desc(&mut self, slot: usize, word: usize, value: u32) {
+        self.descs[slot * RX_DESC_WORDS + word] = value;
+    }
+
+    fn read_buf(&mut self, slot: usize, offset: usize, dst: &mut [u8]) -> usize {
+        let available = self.buf_len.saturating_sub(offset);
+        let mut count = dst.len().min(available);
+        if self.short_read && count > 0 {
+            count -= 1;
+        }
+        dst[..count].copy_from_slice(&self.bufs[slot][offset..offset + count]);
+        count
+    }
+
+    fn sync(&mut self, dir: DmaDir) {
+        match dir {
+            DmaDir::ToDevice => self.to_device_syncs = self.to_device_syncs.saturating_add(1),
+            DmaDir::FromDevice => {
+                self.from_device_syncs = self.from_device_syncs.saturating_add(1);
+            }
+        }
+    }
 }

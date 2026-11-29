@@ -53,6 +53,25 @@ pub enum Error {
     BadMac { mac: [u8; 6] },
     /// `opCapFlags` advertises neither 2 GHz nor 5 GHz operation.
     NoBands { op_cap_flags: u8 },
+    /// RX ring size or buffer length is outside the hardware limits.
+    BadRxConfig { entries: usize, buf_len: usize },
+    /// A descriptor or buffer address does not fit the 32-bit AR5416 fields.
+    DmaAddressTooHigh { slot: usize, addr: u64 },
+    /// A DMA buffer copy returned fewer bytes than the frame length.
+    DmaShortRead { want: usize, got: usize },
+    /// RX was polled or stopped before [`crate::rx::RxRing::start`].
+    RxNotStarted,
+    /// The caller's buffer cannot hold the received frame.
+    RxBufferTooSmall { len: usize, capacity: usize },
+    /// The bounded RX-idle wait expired while stopping the MAC receiver.
+    RxStopTimeout,
+    /// The hardware revision is too old for the AR5416 PHY init path
+    /// (revision 2.2 or later is required, `reg.h:832-835`).
+    UnsupportedPhyRevision { mac_rev: u8 },
+    /// The channel frequency cannot be expressed by the AR5416 synthesizer.
+    InvalidChannel { freq_mhz: u16 },
+    /// The AGC offset calibration did not complete before the deadline.
+    PhyCalTimeout,
 }
 
 impl fmt::Display for Error {
@@ -94,6 +113,30 @@ impl fmt::Display for Error {
                     f,
                     "EEPROM advertises no bands (opCapFlags={op_cap_flags:#04x})"
                 )
+            }
+            Error::BadRxConfig { entries, buf_len } => {
+                write!(f, "bad RX config: entries={entries} buf_len={buf_len}")
+            }
+            Error::DmaAddressTooHigh { slot, addr } => {
+                write!(f, "DMA address {addr:#x} for slot {slot} exceeds 32 bits")
+            }
+            Error::DmaShortRead { want, got } => {
+                write!(f, "DMA buffer copy short: want {want} bytes, got {got}")
+            }
+            Error::RxNotStarted => f.write_str("RX ring not started"),
+            Error::RxBufferTooSmall { len, capacity } => {
+                write!(f, "RX frame is {len} bytes, caller buffer is {capacity}")
+            }
+            Error::RxStopTimeout => f.write_str("RX did not go idle before the deadline"),
+            Error::UnsupportedPhyRevision { mac_rev } => write!(
+                f,
+                "AR5416 hardware revision {mac_rev} is older than 2.2; the PHY init path needs 2.2+"
+            ),
+            Error::InvalidChannel { freq_mhz } => {
+                write!(f, "cannot tune the AR5416 synthesizer to {freq_mhz} MHz")
+            }
+            Error::PhyCalTimeout => {
+                f.write_str("AGC offset calibration did not complete before the deadline")
             }
         }
     }

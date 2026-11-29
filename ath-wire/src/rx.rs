@@ -1,0 +1,746 @@
+//! AR5416 non-EDMA RX ring: descriptor ownership, frame extraction and the
+//! MAC receive-enable/disable sequence.
+//!
+//! Layout and sequencing come from Linux v6.6 ath9k:
+//!
+//! - descriptor: `struct ar5416_desc` (`mac.h:276-305`), 96 bytes
+//!   (`sizeof(struct ar5416_desc)`, `mac.h:276-316`); the ring is walked by
+//!   the `ds_link` pointers, so the stride only has to match the kernel's
+//!   allocation;
+//! - descriptor setup: `ath9k_hw_setuprxdesc` (`ar9002_mac.c:406-417`);
+//! - ring start: `ath_rx_buf_link` + `ath_startrecv` (`recv.c:37-69`,
+//!   `recv.c:441-470`), `AR_RXDP` (`mac.c:669-673`) and `AR_CR = AR_CR_RXE`
+//!   (`ar9002_mac.c:22-25`);
+//! - RX DMA size: `ath9k_hw_set_dma` (`hw.c:1192`);
+//! - filter: `ath_calcrxfilter` (`recv.c:375-438`) and
+//!   `ath9k_hw_setrxfilter` (`hw.c:2891-2912`);
+//! - frame status: `ath9k_hw_rxprocdesc` (`mac.c:524-629`) and the length
+//!   checks in `ath_rxq_...` (`recv.c:830-849`);
+//! - stop: `ath_stoprecv` (`recv.c:480-492`), `ath9k_hw_setrxabort`
+//!   (`mac.c:639-667`) and `ath9k_hw_stopdmarecv` (`mac.c:693-741`).
+//!
+//! The ring is **open**: the last linked descriptor has `ds_link = 0`, and
+//! each processed descriptor is appended to the tail after its status words
+//! are cleared. This mirrors Linux and avoids the hardware overwriting a
+//! descriptor the CPU has not consumed yet.
+
+use crate::error::Error;
+use crate::platform::{Delay, DmaDir, Mmio, RxDma};
+use crate::regs::{
+    AH_TIME_QUANTUM_US, AH_WAIT_TIMEOUT_US, AR_BUF_LEN, AR_CR, AR_CR_RXD, AR_CR_RXE, AR_DATA_LEN,
+    AR_DIAG_RX_ABORT, AR_DIAG_RX_DIS, AR_DIAG_SW, AR_MACMISC, AR_MACMISC_OBS_ENABLE, AR_OBS_BUS_1,
+    AR_OBS_BUS_1_RX_STATE, AR_PHY_ERR, AR_RX_CRC_ERR, AR_RX_DONE, AR_RX_ERRORS, AR_RX_FILTER,
+    AR_RX_FILTER_BCAST, AR_RX_FILTER_BEACON, AR_RX_FILTER_MCAST, AR_RX_FILTER_UCAST,
+    AR_RX_FRAME_OK, AR_RX_MORE, AR_RX_PHY_ERR, AR_RX_POST_DELIM_CRC_ERR, AR_RX_RATE,
+    AR_RX_RATE_INVALID, AR_RX_RATE_S, AR_RX_RSSI_COMBINED, AR_RX_RSSI_COMBINED_S, AR_RXCFG,
+    AR_RXCFG_DMASZ_128B, AR_RXCFG_DMASZ_MASK, AR_RXCFG_ZLFDMA, AR_RXDP, ATH9K_RSSI_BAD,
+    RX_DESC_CTL0, RX_DESC_CTL1, RX_DESC_DATA, RX_DESC_LINK, RX_STATUS0, RX_STATUS1, RX_STATUS2,
+    RX_STATUS4, RX_STATUS8,
+};
+
+/// `sizeof(struct ar5416_desc)` (`mac.h:276-316`): the descriptor stride the
+/// kernel must allocate. Linux allocates `sizeof(struct ath_desc)`
+/// (`mac.h:236-243`) instead, but the ring is walked through the `ds_link`
+/// pointers, so only the kernel's own allocation has to agree with this
+/// value.
+pub const RX_DESC_BYTES: usize = 96;
+/// Words in one 96-byte descriptor (the RX union uses words 0..=12).
+pub const RX_DESC_WORDS: usize = RX_DESC_BYTES / 4;
+
+/// Minimum ring size; a one-entry ring would self-link.
+pub const MIN_RX_ENTRIES: usize = 2;
+/// Upper bound so a bad config cannot make ring setup unbounded.
+pub const MAX_RX_ENTRIES: usize = 256;
+/// Minimum packet-buffer size accepted by the driver.
+pub const MIN_RX_BUF_LEN: usize = 256;
+/// Linux's AR5416 RX buffer size: `IEEE80211_MAX_MPDU_LEN / 2`
+/// (`ath9k.h:124-127`, `recv.c:280`), with no EDMA status prefix.
+pub const DEFAULT_RX_BUF_LEN: usize = 1926;
+/// Hardware FCS appended to every received frame (`init.c:961`).
+pub const RX_FCS_LEN: usize = 4;
+/// Shortest usable frame after the FCS is removed: upstream discards frames
+/// shorter than 10 bytes (`recv.c:835-839`).
+const MIN_FRAME_LEN: usize = 10;
+
+/// Receive filter used while scanning: unicast, multicast, broadcast and
+/// beacons. `ath_calcrxfilter` always sets the first three
+/// (`recv.c:383-384`) and selects `ATH9K_RX_FILTER_BEACON` for a scanning
+/// station because mac80211 raises `FIF_BCN_PRBRESP_PROMISC`
+/// (`recv.c:402-407`).
+pub const SCAN_RX_FILTER: u32 =
+    AR_RX_FILTER_UCAST | AR_RX_FILTER_MCAST | AR_RX_FILTER_BCAST | AR_RX_FILTER_BEACON;
+
+/// RX ring sizing and bounded-wait configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxConfig {
+    /// Number of descriptors/buffers (2..=[`MIN_RX_ENTRIES`],
+    /// <=[`MAX_RX_ENTRIES`]).
+    pub entries: usize,
+    /// Bytes the hardware may write per frame (including FCS).
+    pub buf_len: usize,
+    /// Deadline for the RX-idle wait in [`RxRing::stop`].
+    pub timeout_us: u32,
+}
+
+impl Default for RxConfig {
+    fn default() -> Self {
+        RxConfig {
+            entries: 64,
+            buf_len: DEFAULT_RX_BUF_LEN,
+            timeout_us: AH_WAIT_TIMEOUT_US,
+        }
+    }
+}
+
+/// Hardware-level RX counters. They saturate instead of wrapping.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RxStats {
+    /// Frames copied to the caller.
+    pub frames: u32,
+    /// Frames dropped because the hardware reported a CRC error.
+    pub crc_errors: u32,
+    /// Frames dropped because the hardware reported a PHY error.
+    pub phy_errors: u32,
+    /// Other drops (corrupt descriptor, fragments, decrypt/key errors).
+    pub dropped: u32,
+    /// Frames shorter than a valid 802.11 header plus FCS.
+    pub short: u32,
+    /// Frames that did not fit the caller's buffer.
+    pub truncated: u32,
+}
+
+/// A delivered frame and the status fields F2 uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxFrameInfo {
+    /// Frame length **without** the 4-byte FCS.
+    pub len: usize,
+    /// Hardware rate index (`AR_RxRate`, `mac.h:528`).
+    pub rate: u8,
+    /// Combined RSSI in dBm.
+    ///
+    /// The hardware reports a raw byte; upstream converts it with
+    /// `rxs->signal = ah->noise + rs_rssi` (`common.c:271`), where
+    /// `ah->noise` starts at `ATH_DEFAULT_NOISE_FLOOR` (`hw.h:72`, i.e.
+    /// `-95`) and is only raised by an EEPROM noise-floor override
+    /// (`calib.c:72-85`) that this crate does not implement.
+    pub rssi: i8,
+    /// 32-bit TSF snapshot from `ds_rxstatus2` (`mac.h:538`).
+    pub tsf: u32,
+}
+
+/// Non-EDMA RX ring over injected DMA memory.
+#[derive(Debug)]
+pub struct RxRing<R: RxDma> {
+    dma: R,
+    entries: usize,
+    buf_len: usize,
+    timeout_us: u32,
+    next: usize,
+    tail: usize,
+    desc0: u32,
+    started: bool,
+    stats: RxStats,
+}
+
+impl<R: RxDma> RxRing<R> {
+    /// Validate the configuration, write every descriptor and link the ring
+    /// (except the tail, whose `ds_link` stays zero).
+    pub fn new(dma: R, config: &RxConfig) -> Result<Self, Error> {
+        if config.entries < MIN_RX_ENTRIES
+            || config.entries > MAX_RX_ENTRIES
+            || config.buf_len < MIN_RX_BUF_LEN
+            || config.buf_len > AR_BUF_LEN as usize
+            || dma.buf_len() < config.buf_len
+        {
+            return Err(Error::BadRxConfig {
+                entries: config.entries,
+                buf_len: config.buf_len,
+            });
+        }
+
+        let desc0 = checked_addr(dma.desc_phys(0), 0)?;
+        let mut ring = RxRing {
+            dma,
+            entries: config.entries,
+            buf_len: config.buf_len,
+            timeout_us: config.timeout_us,
+            next: 0,
+            tail: config.entries - 1,
+            desc0,
+            started: false,
+            stats: RxStats::default(),
+        };
+        ring.init_descriptors()?;
+        Ok(ring)
+    }
+
+    fn init_descriptors(&mut self) -> Result<(), Error> {
+        for slot in 0..self.entries {
+            let data = checked_addr(self.dma.buf_phys(slot), slot)?;
+            self.dma.write_desc(slot, RX_DESC_LINK, 0);
+            self.dma.write_desc(slot, RX_DESC_DATA, data);
+            self.dma.write_desc(slot, RX_DESC_CTL0, 0);
+            self.dma
+                .write_desc(slot, RX_DESC_CTL1, self.buf_len as u32 & AR_BUF_LEN);
+            for word in RX_STATUS0..=RX_STATUS8 {
+                self.dma.write_desc(slot, word, 0);
+            }
+        }
+        for slot in 0..self.entries - 1 {
+            let next = checked_addr(self.dma.desc_phys(slot + 1), slot + 1)?;
+            self.dma.write_desc(slot, RX_DESC_LINK, next);
+        }
+        self.dma.sync(DmaDir::ToDevice);
+        Ok(())
+    }
+
+    /// Program `AR_RXDP`, the 128-byte DMA burst size, the scan filter and
+    /// `AR_CR_RXE`, then unblock the RX block (`ath_startrecv`,
+    /// `recv.c:441-470`; `ath9k_hw_setrxfilter`, `hw.c:2891-2912`;
+    /// `ath9k_hw_startpcureceive`, `mac.c:675-683`).
+    pub fn start<M: Mmio>(&mut self, mmio: &mut M) -> Result<(), Error> {
+        if self.started {
+            return Ok(());
+        }
+        mmio.write32(AR_RXDP, self.desc0);
+        let rxcfg = mmio.read32(AR_RXCFG);
+        mmio.write32(
+            AR_RXCFG,
+            (rxcfg & !(AR_RXCFG_DMASZ_MASK | AR_RXCFG_ZLFDMA)) | AR_RXCFG_DMASZ_128B,
+        );
+        // No PHY-error filter is requested, so `ath9k_hw_setrxfilter` writes
+        // zero to `AR_PHY_ERR` and clears `AR_RXCFG_ZLFDMA` (`hw.c:2896-2910`).
+        mmio.write32(AR_PHY_ERR, 0);
+        mmio.write32(AR_RX_FILTER, SCAN_RX_FILTER);
+        mmio.write32(AR_CR, AR_CR_RXE);
+        let diag = mmio.read32(AR_DIAG_SW);
+        mmio.write32(AR_DIAG_SW, diag & !(AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT));
+        self.started = true;
+        Ok(())
+    }
+
+    /// Block the RX block, stop DMA and wait for the MAC RX state to go idle.
+    ///
+    /// Mirrors `ath_stoprecv` (`recv.c:480-492`): assert
+    /// `AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT`, clear the PCU filter
+    /// (`ath9k_hw_setrxfilter(ah, 0)`, `hw.c:2891-2912`), write `AR_CR_RXD`,
+    /// poll `AR_CR_RXE` low, then poll `AR_OBS_BUS_1_RX_STATE` low. Each poll
+    /// is bounded by [`RxConfig::timeout_us`] (Linux uses `AH_WAIT_TIMEOUT`
+    /// for the MAC and 10 ms for DMA).
+    ///
+    /// Deliberate deviation: on timeout Linux clears the abort bits and
+    /// returns; this driver leaves the RX block asserted so the hardware
+    /// cannot keep writing into a ring the driver no longer trusts. The
+    /// caller must reset the chip.
+    pub fn stop<M: Mmio, D: Delay>(&mut self, mmio: &mut M, delay: &mut D) -> Result<(), Error> {
+        if !self.started {
+            return Ok(());
+        }
+        let diag = mmio.read32(AR_DIAG_SW);
+        mmio.write32(AR_DIAG_SW, diag | AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
+        // `ath9k_hw_setrxfilter(ah, 0)` (`hw.c:2891-2912`): no PCU filter, no
+        // PHY-error filter and no zero-length DMA.
+        mmio.write32(AR_RX_FILTER, 0);
+        mmio.write32(AR_PHY_ERR, 0);
+        let rxcfg = mmio.read32(AR_RXCFG);
+        mmio.write32(AR_RXCFG, rxcfg & !AR_RXCFG_ZLFDMA);
+        // `ath9k_hw_stopdmarecv` enables access to the DMA and MAC
+        // observation buses before it disables the DMA engine
+        // (`mac.c:700-704`); the observation bus is what the `AR_OBS_BUS_1`
+        // poll below reads.
+        mmio.write32(AR_MACMISC, AR_MACMISC_OBS_ENABLE);
+        mmio.write32(AR_CR, AR_CR_RXD);
+
+        let mut waited = 0u32;
+        while mmio.read32(AR_CR) & AR_CR_RXE != 0 {
+            if waited >= self.timeout_us {
+                return Err(Error::RxStopTimeout);
+            }
+            delay.delay_us(AH_TIME_QUANTUM_US);
+            waited = waited.saturating_add(AH_TIME_QUANTUM_US);
+        }
+
+        let mut waited = 0u32;
+        while mmio.read32(AR_OBS_BUS_1) & AR_OBS_BUS_1_RX_STATE != 0 {
+            if waited >= self.timeout_us {
+                return Err(Error::RxStopTimeout);
+            }
+            delay.delay_us(AH_TIME_QUANTUM_US);
+            waited = waited.saturating_add(AH_TIME_QUANTUM_US);
+        }
+        self.started = false;
+        Ok(())
+    }
+
+    /// Deliver the next completed frame in ring order.
+    ///
+    /// Returns `Ok(None)` when the next descriptor is not done, when the frame
+    /// is corrupt, or when it is a fragment. The descriptor is always recycled
+    /// (except on a DMA-address failure), so the ring keeps moving.
+    pub fn next(&mut self, out: &mut [u8]) -> Result<Option<RxFrameInfo>, Error> {
+        if !self.started {
+            return Err(Error::RxNotStarted);
+        }
+
+        let slot = self.next;
+        self.dma.sync(DmaDir::FromDevice);
+        let status8 = self.dma.read_desc(slot, RX_STATUS8);
+        if status8 & AR_RX_DONE == 0 {
+            return Ok(None);
+        }
+
+        let status0 = self.dma.read_desc(slot, RX_STATUS0);
+        let status1 = self.dma.read_desc(slot, RX_STATUS1);
+        let status2 = self.dma.read_desc(slot, RX_STATUS2);
+        let status4 = self.dma.read_desc(slot, RX_STATUS4);
+
+        let rate = ((status0 & AR_RX_RATE) >> AR_RX_RATE_S) as u8;
+        let rssi_raw = ((status4 & AR_RX_RSSI_COMBINED) >> AR_RX_RSSI_COMBINED_S) as u8;
+        // `AR_PostDelimCRCErr` means the hardware could not measure the
+        // signal; upstream reports `ATH9K_RSSI_BAD` instead of a bogus
+        // value (`mac.c:544-551`).
+        let rssi = if status8 & AR_RX_POST_DELIM_CRC_ERR != 0 {
+            ATH9K_RSSI_BAD
+        } else {
+            rssi_dbm(rssi_raw)
+        };
+        let tsf = status2;
+        let len = (status1 & AR_DATA_LEN) as usize;
+
+        let outcome = if status8 & AR_RX_FRAME_OK == 0 {
+            if status8 & AR_RX_PHY_ERR != 0 {
+                bump(&mut self.stats.phy_errors);
+            } else if status8 & AR_RX_CRC_ERR != 0 {
+                bump(&mut self.stats.crc_errors);
+            }
+            bump(&mut self.stats.dropped);
+            Ok(None)
+        } else if status8 & AR_RX_ERRORS != 0 {
+            // RxFrameOK with an error bit is the "corrupt descriptor" case
+            // (`mac.c:612-618`).
+            bump(&mut self.stats.dropped);
+            Ok(None)
+        } else if rate >= AR_RX_RATE_INVALID {
+            // Only MCS16 and below are supported; a higher rate index means
+            // the descriptor is corrupt (`mac.c:620-622`).
+            bump(&mut self.stats.dropped);
+            Ok(None)
+        } else if status1 & AR_RX_MORE != 0 {
+            // Fragmented frames are not reassembled in F2.
+            bump(&mut self.stats.dropped);
+            Ok(None)
+        } else if len < MIN_FRAME_LEN || len > self.buf_len {
+            bump(&mut self.stats.short);
+            Ok(None)
+        } else {
+            let frame_len = len - RX_FCS_LEN;
+            if out.len() < frame_len {
+                bump(&mut self.stats.truncated);
+                Err(Error::RxBufferTooSmall {
+                    len: frame_len,
+                    capacity: out.len(),
+                })
+            } else {
+                let copied = self.dma.read_buf(slot, 0, &mut out[..frame_len]);
+                if copied != frame_len {
+                    bump(&mut self.stats.dropped);
+                    Err(Error::DmaShortRead {
+                        want: frame_len,
+                        got: copied,
+                    })
+                } else {
+                    bump(&mut self.stats.frames);
+                    Ok(Some(RxFrameInfo {
+                        len: frame_len,
+                        rate,
+                        rssi,
+                        tsf,
+                    }))
+                }
+            }
+        };
+
+        self.recycle(slot)?;
+        self.next = (slot + 1) % self.entries;
+        outcome
+    }
+
+    /// Clear the status words, unlink the descriptor, then append it to the
+    /// open-ring tail with the ownership barrier in between.
+    ///
+    /// The order mirrors `ath_rx_buf_link` (`recv.c:37-69`): unlink first
+    /// (`ds->ds_link = 0`, `recv.c:46`), then clear the status (inside
+    /// `ath9k_hw_setuprxdesc`, `ar9002_mac.c:415`), then link the descriptor
+    /// back into the chain (`recv.c:63-68`). Unlinking before clearing keeps
+    /// the DMA engine away from a descriptor the CPU is rewriting.
+    fn recycle(&mut self, slot: usize) -> Result<(), Error> {
+        self.dma.write_desc(slot, RX_DESC_LINK, 0);
+        for word in RX_STATUS0..=RX_STATUS8 {
+            self.dma.write_desc(slot, word, 0);
+        }
+        self.dma.sync(DmaDir::ToDevice);
+
+        let tail = self.tail;
+        let addr = checked_addr(self.dma.desc_phys(slot), slot)?;
+        self.dma.write_desc(tail, RX_DESC_LINK, addr);
+        self.dma.sync(DmaDir::ToDevice);
+        self.tail = slot;
+        Ok(())
+    }
+
+    /// Hardware counters since ring creation.
+    pub fn stats(&self) -> &RxStats {
+        &self.stats
+    }
+
+    /// Ring size in descriptors.
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+
+    /// Configured buffer length.
+    pub fn buf_len(&self) -> usize {
+        self.buf_len
+    }
+
+    /// True between a successful [`RxRing::start`] and [`RxRing::stop`].
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    /// The injected DMA implementation (diagnostics).
+    pub fn dma(&self) -> &R {
+        &self.dma
+    }
+
+    /// Mutable DMA access for the kernel's diagnostic/test hooks. The driver
+    /// owns descriptor state; do not write descriptors through this.
+    pub fn dma_mut(&mut self) -> &mut R {
+        &mut self.dma
+    }
+}
+
+fn checked_addr(addr: u64, slot: usize) -> Result<u32, Error> {
+    u32::try_from(addr).map_err(|_| Error::DmaAddressTooHigh { slot, addr })
+}
+
+fn rssi_dbm(raw: u8) -> i8 {
+    (i16::from(raw) - 95).clamp(-128, 127) as i8
+}
+
+fn bump(counter: &mut u32) {
+    *counter = counter.saturating_add(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockDelay, MockDma, MockMmio};
+    use std::vec::Vec;
+
+    fn ring(entries: usize, buf_len: usize) -> RxRing<MockDma> {
+        RxRing::new(
+            MockDma::new(entries, buf_len),
+            &RxConfig {
+                entries,
+                buf_len,
+                timeout_us: 1_000,
+            },
+        )
+        .expect("ring config should be valid")
+    }
+
+    fn frame(len: usize) -> Vec<u8> {
+        (0..len).map(|index| index as u8).collect()
+    }
+
+    #[test]
+    fn rejects_bad_configuration() {
+        for (entries, buf_len) in [(1, 512), (MAX_RX_ENTRIES + 1, 512), (4, 0), (4, 0x1000)] {
+            let err = RxRing::new(
+                MockDma::new(4, 512),
+                &RxConfig {
+                    entries,
+                    buf_len,
+                    timeout_us: 1_000,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, Error::BadRxConfig { entries, buf_len });
+        }
+    }
+
+    #[test]
+    fn rejects_dma_addresses_above_32_bits() {
+        let dma = MockDma::with_bases(4, 512, u64::from(u32::MAX) + 1, 0x2000_0000);
+        let err = RxRing::new(
+            dma,
+            &RxConfig {
+                entries: 4,
+                buf_len: 512,
+                timeout_us: 1_000,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::DmaAddressTooHigh { slot: 0, .. }));
+    }
+
+    #[test]
+    fn links_descriptors_and_programs_mac() {
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+
+        assert_eq!(ring.dma().desc_word(0, RX_DESC_LINK), 0x1060);
+        assert_eq!(ring.dma().desc_word(0, RX_DESC_DATA), 0x2000_0000);
+        assert_eq!(ring.dma().desc_word(0, RX_DESC_CTL0), 0);
+        assert_eq!(ring.dma().desc_word(0, RX_DESC_CTL1), 512);
+        assert_eq!(ring.dma().desc_word(3, RX_DESC_LINK), 0, "tail stays open");
+
+        ring.start(&mut mmio).unwrap();
+        assert!(ring.is_started());
+        assert_eq!(mmio.rxdp, 0x1000);
+        assert_eq!(mmio.rxcfg & AR_RXCFG_DMASZ_MASK, AR_RXCFG_DMASZ_128B);
+        assert_eq!(mmio.rx_filter, SCAN_RX_FILTER);
+        assert_eq!(mmio.cr, AR_CR_RXE);
+        assert_eq!(mmio.diag_sw & (AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT), 0);
+    }
+
+    #[test]
+    fn delivers_a_frame_and_recycles_it() {
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        let payload = frame(60);
+        ring.dma_mut()
+            .inject_frame(0, &payload, 0x0B, 0xB0, 0x1234_5678);
+
+        let mut out = [0u8; 128];
+        let info = ring.next(&mut out).unwrap().expect("frame should arrive");
+        assert_eq!(info.len, payload.len());
+        assert_eq!(&out[..info.len], &payload[..]);
+        assert_eq!(info.rate, 0x0B);
+        assert_eq!(info.tsf, 0x1234_5678);
+        assert_eq!(info.rssi, 81);
+        assert_eq!(ring.stats().frames, 1);
+
+        assert_eq!(ring.dma().desc_word(0, RX_STATUS8), 0);
+        assert_eq!(ring.dma().desc_word(3, RX_DESC_LINK), 0x1000);
+        assert_eq!(ring.next, 1);
+    }
+
+    #[test]
+    fn empty_ring_returns_none() {
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        let mut out = [0u8; 128];
+        assert!(ring.next(&mut out).unwrap().is_none());
+    }
+
+    #[test]
+    fn reports_no_signal_value_after_a_post_delimiter_crc_error() {
+        // `AR_PostDelimCRCErr` means the hardware could not measure the
+        // signal; upstream reports `ATH9K_RSSI_BAD` (`mac.c:544-551`).
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        let payload = frame(60);
+        ring.dma_mut()
+            .inject_frame(0, &payload, 0x0B, 0xB0, 0x1234_5678);
+        ring.dma_mut().set_status(
+            0,
+            RX_STATUS8,
+            AR_RX_DONE | AR_RX_FRAME_OK | AR_RX_POST_DELIM_CRC_ERR,
+        );
+
+        let mut out = [0u8; 128];
+        let info = ring.next(&mut out).unwrap().expect("frame should arrive");
+        assert_eq!(info.rssi, ATH9K_RSSI_BAD);
+    }
+
+    #[test]
+    fn the_descriptor_is_unlinked_before_its_status_is_cleared() {
+        // `ath_rx_buf_link` (`recv.c:45-48`) unlinks the descriptor first so
+        // the DMA engine cannot touch it while the CPU rewrites it.
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        let payload = frame(60);
+        ring.dma_mut()
+            .inject_frame(0, &payload, 0x0B, 0xB0, 0x1234_5678);
+        let mut out = [0u8; 128];
+        ring.next(&mut out).unwrap().expect("frame should arrive");
+
+        // The descriptor was unlinked and its status cleared.
+        assert_eq!(ring.dma().desc_word(0, RX_DESC_LINK), 0);
+        assert_eq!(ring.dma().desc_word(0, RX_STATUS8), 0);
+        // ... and it is now the tail of the chain.
+        assert_eq!(ring.dma().desc_word(3, RX_DESC_LINK), 0x1000);
+        assert_eq!(ring.tail, 0);
+    }
+
+    #[test]
+    fn drops_crc_and_phy_errors() {
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        ring.dma_mut()
+            .set_status(0, RX_STATUS8, AR_RX_DONE | AR_RX_CRC_ERR);
+        ring.dma_mut()
+            .set_status(1, RX_STATUS8, AR_RX_DONE | AR_RX_PHY_ERR);
+        let mut out = [0u8; 128];
+        assert_eq!(ring.next(&mut out).unwrap(), None);
+        assert_eq!(ring.next(&mut out).unwrap(), None);
+        assert_eq!(ring.stats().crc_errors, 1);
+        assert_eq!(ring.stats().phy_errors, 1);
+        assert_eq!(ring.stats().dropped, 2);
+    }
+
+    #[test]
+    fn drops_a_frame_with_an_invalid_rate_index() {
+        // Only MCS16 and below exist; a higher index means the descriptor is
+        // corrupt (`ath9k_hw_rxprocdesc`, `mac.c:620-622`).
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        let payload = frame(60);
+        ring.dma_mut()
+            .inject_frame(0, &payload, AR_RX_RATE_INVALID, 0xB0, 0x1234_5678);
+        ring.dma_mut()
+            .set_status(0, RX_STATUS8, AR_RX_DONE | AR_RX_FRAME_OK);
+
+        let mut out = [0u8; 128];
+        assert_eq!(ring.next(&mut out).unwrap(), None);
+        assert_eq!(ring.stats().dropped, 1);
+        assert_eq!(ring.stats().frames, 0);
+    }
+
+    #[test]
+    fn drops_short_and_oversized_lengths() {
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        ring.dma_mut()
+            .set_status(0, RX_STATUS8, AR_RX_DONE | AR_RX_FRAME_OK);
+        ring.dma_mut().set_status(0, RX_STATUS1, 4);
+        ring.dma_mut()
+            .set_status(1, RX_STATUS8, AR_RX_DONE | AR_RX_FRAME_OK);
+        ring.dma_mut().set_status(1, RX_STATUS1, 4095);
+
+        let mut out = [0u8; 128];
+        assert_eq!(ring.next(&mut out).unwrap(), None);
+        assert_eq!(ring.next(&mut out).unwrap(), None);
+        assert_eq!(ring.stats().short, 2);
+    }
+
+    #[test]
+    fn reports_a_too_small_caller_buffer_and_recycles() {
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        ring.dma_mut().inject_frame(0, &frame(100), 0x80, 0, 0);
+        let mut out = [0u8; 10];
+        let err = ring.next(&mut out).unwrap_err();
+        assert_eq!(
+            err,
+            Error::RxBufferTooSmall {
+                len: 100,
+                capacity: 10
+            }
+        );
+        assert_eq!(ring.stats().truncated, 1);
+        assert_eq!(ring.dma().desc_word(3, RX_DESC_LINK), 0x1000);
+        assert_eq!(ring.next, 1);
+    }
+
+    #[test]
+    fn reports_a_short_dma_read() {
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut().inject_frame(0, &frame(60), 0x80, 0, 0);
+        ring.dma_mut().short_read = true;
+
+        let mut out = [0u8; 128];
+        let err = ring.next(&mut out).unwrap_err();
+        assert!(matches!(err, Error::DmaShortRead { want: 60, got: 59 }));
+        assert_eq!(ring.stats().dropped, 1);
+    }
+
+    #[test]
+    fn polling_before_start_is_an_error() {
+        let mut ring = ring(4, 512);
+        let mut out = [0u8; 128];
+        assert_eq!(ring.next(&mut out), Err(Error::RxNotStarted));
+    }
+
+    #[test]
+    fn stop_is_bounded_and_clears_rxe() {
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        let mut delay = MockDelay::default();
+        ring.start(&mut mmio).unwrap();
+        ring.stop(&mut mmio, &mut delay).unwrap();
+        assert!(!ring.is_started());
+        assert_eq!(mmio.cr & AR_CR_RXE, 0);
+        assert_eq!(
+            mmio.diag_sw & (AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT),
+            AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT
+        );
+    }
+
+    #[test]
+    fn stop_clears_the_pcu_filter() {
+        // `ath_stoprecv` calls `ath9k_hw_setrxfilter(ah, 0)`
+        // (`recv.c:486`, `hw.c:2891-2912`).
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        let mut delay = MockDelay::default();
+        ring.start(&mut mmio).unwrap();
+        assert_ne!(mmio.rx_filter, 0);
+        ring.stop(&mut mmio, &mut delay).unwrap();
+        assert_eq!(mmio.rx_filter, 0);
+        assert_eq!(mmio.phy_err, 0);
+    }
+
+    #[test]
+    fn stop_enables_the_observation_bus() {
+        // `ath9k_hw_stopdmarecv` writes `AR_MACMISC` so the observation bus
+        // the driver polls is routed out (`mac.c:700-704`).
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        let mut delay = MockDelay::default();
+        ring.start(&mut mmio).unwrap();
+        ring.stop(&mut mmio, &mut delay).unwrap();
+        assert_eq!(mmio.regs.get(&AR_MACMISC), Some(&AR_MACMISC_OBS_ENABLE));
+        assert_eq!(AR_MACMISC_OBS_ENABLE, 0x8100);
+    }
+
+    #[test]
+    fn stop_timeout_is_bounded_and_leaves_the_block_asserted() {
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio {
+            obs_bus_1: AR_OBS_BUS_1_RX_STATE,
+            ..MockMmio::default()
+        };
+        let mut delay = MockDelay::default();
+        ring.start(&mut mmio).unwrap();
+
+        let err = ring.stop(&mut mmio, &mut delay).unwrap_err();
+        assert_eq!(err, Error::RxStopTimeout);
+        assert!(delay.total_us >= 1_000);
+        assert_eq!(mmio.cr & AR_CR_RXE, 0);
+        assert_ne!(
+            mmio.diag_sw & (AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT),
+            0,
+            "the RX block must stay asserted after a failed stop"
+        );
+    }
+}

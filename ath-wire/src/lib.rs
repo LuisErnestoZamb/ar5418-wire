@@ -1,11 +1,14 @@
 //! Pure, host-testable bring-up logic for the Atheros AR5418 Wi-Fi chip
 //! (PCI `168c:0024`, class `0280`) in the from-scratch `reemplazo` kernel.
 //!
-//! This crate is the **F1 probe** foundation: it identifies the chip, resets
-//! it, reads the on-chip EEPROM, validates the base header, extracts the MAC
-//! address and reports the supported bands/channels. It contains no `unsafe`
-//! code and no dependencies; the MMIO/PCI/DMA glue lives in the kernel, behind
-//! the [`Mmio`], [`PciConfig`] and [`Delay`] traits.
+//! F1 identifies the chip, resets it, reads the on-chip EEPROM, validates the
+//! base header, extracts the MAC address and reports the supported
+//! bands/channels. F2 adds the non-EDMA RX ring, descriptor status decoding,
+//! 802.11 beacon/probe-response parsing and a fixed-capacity BSS cache, plus
+//! the AR5416 PHY bring-up (static initvals, analog banks, channel tuning and
+//! the AGC offset calibration). The crate contains no `unsafe` code and no
+//! dependencies; the MMIO/PCI/DMA glue lives in the kernel, behind the
+//! [`Mmio`], [`PciConfig`], [`Delay`] and [`RxDma`] traits.
 //!
 //! # Sources — no register here is remembered or invented
 //!
@@ -23,6 +26,19 @@
 //! | `ath9k/pci.c` | `c4213a730e09c01d0eefa7eab5533fc35c54cb1c879b5448c34f90843bc5763e` | PCI probe, EEPROM access |
 //! | `ath9k/common-init.c` | `087a0d90d0918d1a3b012292958492e2dc33a1ad843eb20808489b584e90d888` | 2 GHz / 5 GHz channel tables |
 //! | `ath9k/phy.h` | `edab45a51cfa37c1226a90d59d1f7474a65758802518b0d00f6e34fd93ddddf2` | `AR_PHY_CHIP_ID` |
+//! | `ath9k/mac.h` | `0d4c129e6e49a04962ac583928c5ab53efbf50f40f77f3856f16617ed2e2cad9` | RX descriptor layout, status bits, RX filter bits |
+//! | `ath9k/mac.c` | `58267e6ca24c00e4fe0b15bdbbbe9b708c0a8e5dc9a1865f3e94a64225df3b9f` | RX abort/stop, descriptor status decode |
+//! | `ath9k/ar9002_mac.c` | `abae5a5e8b717d8110cb95406641a56f0148aa24a4a1264665f96e44ff20ae12` | `setuprxdesc`, `AR_CR_RXE` |
+//! | `ath9k/recv.c` | `a5f124122dd9f44d81a07c2a1a7f6430a2aa564480462c97e96a3e51650309ea` | RX ring setup, buffer size, scan filter |
+//! | `ath9k/init.c` | `11f6d99e80a2ea585f47a70c15ddd891115c5ab633587307a7c7f673c2773562` | `RX_INCLUDES_FCS` |
+//! | `ath9k/ath9k.h` | `253bd71ae31a4867529dfb40c0a0aff174402151aaa0e34e1076593000d6cd4e` | `IEEE80211_MAX_MPDU_LEN` |
+//! | `ath9k/hw.h` | `e8d59af29f0e60ecdf59c4e02b81b42e61794bbcd718ca8ce68b9b34b556808c` | `AH_WAIT_TIMEOUT` |
+//! | `ath9k/ar5008_phy.c` | `1042af18f89aec9df5b2c60abac02b5f4c35509266ea32bbdcc44fbb565e078e` | PHY initvals sequence, channel tuning, analog banks |
+//! | `ath9k/ar5008_initvals.h` | `2505592036abbe2302c6341b50364ee25690ee99a00b2f45300691551f351e30` | `ar5416Modes`, `ar5416Common`, `ar5416Addac`, `ar5416Bank6TPC` |
+//! | `ath9k/ar9002_hw.c` | `bd9fa7a5003ae5aa45a59497db8f3f5cddcd672fee1e80d93b90ff5e859b598b` | AR5416 table selection |
+//! | `ath9k/ar9002_calib.c` | `3629a1647d4577c81be321558ac1c29b2f5a8a72d2cd96388e0b63aa33a2d54b` | AGC offset calibration |
+//! | `ath9k/ar9002_phy.h` | `d2cceaa4340087d8bd961f9704d4361d9e22e737d038076294f1b172deb8f5fd` | PHY register addresses |
+//! | `ath9k/calib.h` | `f4316b58727cb50f7ce6d7c2ad827700a899cb329857c0d44b0e9f5e69d2121d` | `INI_RA` initval table access |
 //! | `ath/reg.h` | `e719ccdd6f97dd727f158573a8a1ee20ca232acdf4564448514a2494a2a38464` | `AR_STA_ID1` (shared MAC register) |
 //!
 //! Pinned URLs:
@@ -31,6 +47,16 @@
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/eeprom_def.c`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/pci.c`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/common-init.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/mac.h`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/mac.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/recv.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/ar5008_phy.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/ar5008_initvals.h`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/ar9002_hw.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/ar9002_calib.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/ar9002_phy.h`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/calib.h`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/reg.h`
 //!
 //! # Hardware facts assumed by the probe
 //!
@@ -58,10 +84,25 @@
 //!
 //! # Status
 //!
-//! F0 (scaffold) and F1 (probe/EEPROM/MAC/channels) are implemented and
-//! host-tested. RX rings (F2), TX (F3), association (F4), WPA2 (F5) and the
-//! `net::Nic` bridge (F6) are not. QEMU does not emulate this chip, so F1's
-//! acceptance is one [`DeviceInfo`] log line from the real MacBook2,1.
+//! F0 (scaffold), F1 (probe/EEPROM/MAC/channels) and F2 (RX ring, descriptor
+//! decode, beacon parsing, BSS cache) are implemented and host-tested. The
+//! static AR5416 PHY bring-up (initvals, analog banks, channel tuning, AGC
+//! offset calibration) is ported in [`phy`] and [`phy_initvals`].
+//!
+//! F2 is **not** validated on hardware yet: the dynamic PHY (ANI / noise
+//! floor, spur mitigation, delta slope, board values) is still missing, so a
+//! real beacon counter has never been observed. On real hardware,
+//! [`RxRing::start`] plus [`Phy::bring_up`] are necessary but not sufficient;
+//! see `DESIGN.md`.
+//!
+//! [`PhyConfig::from_device_info`] wires a probed card into the PHY bring-up
+//! without mixing up the hardware revision and the EEPROM version — the
+//! unmodified ADDAC table is selected by the `AR_SREV` hardware revision
+//! (`AR_SREV_5416_22_OR_LATER`), not by the EEPROM version.
+//!
+//! TX (F3), association (F4), WPA2 (F5) and the `net::Nic` bridge (F6) are not
+//! implemented. QEMU does not emulate this chip, so acceptance is the
+//! [`DeviceInfo`] log line and the RX/scan counters from the real MacBook2,1.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -75,14 +116,23 @@ pub mod channel;
 pub mod eeprom;
 pub mod error;
 pub mod pci;
+pub mod phy;
+pub mod phy_initvals;
 pub mod platform;
 pub mod probe;
 pub mod regs;
+pub mod rx;
+pub mod scan;
+pub mod wlan;
 
 pub use channel::{Band, Bands, CHANNELS_2GHZ, CHANNELS_5GHZ, Channel};
-pub use eeprom::{EepromBaseHeader, EepromInfo};
+pub use eeprom::{EepromBaseHeader, EepromInfo, ModalCal};
 pub use error::Error;
 pub use pci::{PciId, is_target, mem_bar_address};
-pub use platform::{Delay, Mmio, PciConfig};
+pub use phy::{Phy, PhyConfig, PhyMode};
+pub use platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
 pub use probe::{DeviceInfo, ProbeConfig, probe};
 pub use regs::{MacRevision, decode_srev};
+pub use rx::{RxConfig, RxFrameInfo, RxRing, RxStats, SCAN_RX_FILTER};
+pub use scan::{BssEntry, MAX_BSS, ScanCache, ScanUpdate};
+pub use wlan::{BeaconInfo, FrameError, RsnInfo, Ssid};
