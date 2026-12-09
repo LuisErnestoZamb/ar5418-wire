@@ -120,6 +120,7 @@ mod test_support;
 pub mod channel;
 pub mod eeprom;
 pub mod error;
+pub mod frame;
 pub mod pci;
 pub mod phy;
 pub mod phy_initvals;
@@ -128,11 +129,15 @@ pub mod probe;
 pub mod regs;
 pub mod rx;
 pub mod scan;
+pub mod tx;
 pub mod wlan;
 
 pub use channel::{Band, Bands, CHANNELS_2GHZ, CHANNELS_5GHZ, Channel};
 pub use eeprom::{EepromBaseHeader, EepromInfo, ModalCal};
 pub use error::Error;
+pub use frame::{
+    FrameBuildError, ProbeRequest, ProbeResponse, ProbeResponseSink, dispatch_probe_response,
+};
 pub use pci::{PciId, is_target, mem_bar_address};
 pub use phy::{Phy, PhyConfig, PhyMode};
 pub use platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
@@ -140,4 +145,5 @@ pub use probe::{DeviceInfo, IdentityInfo, ProbeConfig, probe, probe_identity_onl
 pub use regs::{MacRevision, decode_srev};
 pub use rx::{RxConfig, RxFrameInfo, RxRing, RxStats, SCAN_RX_FILTER};
 pub use scan::{BssEntry, MAX_BSS, ScanCache, ScanUpdate};
+pub use tx::{TxConfig, TxDma, TxError, TxRing, TxStats, TxStatus};
 pub use wlan::{BeaconInfo, FrameError, RsnInfo, Ssid};
