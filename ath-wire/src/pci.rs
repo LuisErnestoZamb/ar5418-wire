@@ -97,6 +97,18 @@ pub fn enable_memory_and_bus_master<P: PciConfig>(pci: &mut P) {
     );
 }
 
+/// Enable memory-space decoding **only** (`pci.c:948` sets both bits; this is
+/// the staged-probe half).
+///
+/// The staged F1 identity step performs no DMA, so bus mastering stays clear
+/// until F2 allocates the RX rings. Keeping the two bits in separate helpers
+/// means the identity stage cannot grant bus mastering by accident — it never
+/// calls the function that does.
+pub fn enable_memory_space<P: PciConfig>(pci: &mut P) {
+    let command = pci.read_u16(PCI_COMMAND);
+    pci.write_u16(PCI_COMMAND, command | PCI_COMMAND_MEMORY_SPACE);
+}
+
 /// Decode a *memory* BAR address from BAR0 (+ BAR1 when the BAR is 64-bit).
 ///
 /// PCI BAR low bits are flags: bit 0 = I/O space, bits 2:1 = type (`0b10`
@@ -120,6 +132,7 @@ pub const fn mem_bar_address(bar0: u32, bar1: u32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::MockPci;
 
     #[test]
     fn target_ids_are_exact() {
@@ -168,6 +181,18 @@ mod tests {
         assert_eq!(mem_bar_address(0x0000_1001, 0), None); // I/O space
         assert_eq!(mem_bar_address(0x0000_0000, 0), None); // unassigned
         assert_eq!(mem_bar_address(0x0000_0004, 0), None); // 64-bit, zero
+    }
+
+    #[test]
+    fn enable_memory_space_leaves_bus_mastering_clear() {
+        let mut pci = MockPci::ar5418();
+        enable_memory_space(&mut pci);
+        assert_eq!(pci.command & PCI_COMMAND_MEMORY_SPACE, 0x2);
+        assert_eq!(
+            pci.command & PCI_COMMAND_BUS_MASTER,
+            0,
+            "the staged identity probe must not grant bus mastering"
+        );
     }
 
     #[test]

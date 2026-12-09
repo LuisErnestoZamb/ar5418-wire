@@ -84,10 +84,15 @@
 //!
 //! # Status
 //!
-//! F0 (scaffold), F1 (probe/EEPROM/MAC/channels) and F2 (RX ring, descriptor
-//! decode, beacon parsing, BSS cache) are implemented and host-tested. The
-//! static AR5416 PHY bring-up (initvals, analog banks, channel tuning, AGC
-//! offset calibration) is ported in [`phy`] and [`phy_initvals`].
+//! F0 (scaffold), F1 (identity, probe/EEPROM/MAC/channels) and F2 (RX ring,
+//! descriptor decode, beacon parsing, BSS cache) are implemented and
+//! host-tested. The boot path uses the staged F1 entry point
+//! [`probe_identity_only`]: PCI identity plus one `AR_SREV` read, no reset and
+//! no EEPROM access — those run only behind their own bring-up step, because
+//! they are the unvalidated-on-silicon part. The full [`probe`] stays
+//! available for that step. The static AR5416 PHY bring-up (initvals, analog
+//! banks, channel tuning, AGC offset calibration) is ported in [`phy`] and
+//! [`phy_initvals`].
 //!
 //! F2 is **not** validated on hardware yet: the dynamic PHY (ANI / noise
 //! floor, spur mitigation, delta slope, board values) is still missing, so a
@@ -131,7 +136,7 @@ pub use error::Error;
 pub use pci::{PciId, is_target, mem_bar_address};
 pub use phy::{Phy, PhyConfig, PhyMode};
 pub use platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
-pub use probe::{DeviceInfo, ProbeConfig, probe};
+pub use probe::{DeviceInfo, IdentityInfo, ProbeConfig, probe, probe_identity_only};
 pub use regs::{MacRevision, decode_srev};
 pub use rx::{RxConfig, RxFrameInfo, RxRing, RxStats, SCAN_RX_FILTER};
 pub use scan::{BssEntry, MAX_BSS, ScanCache, ScanUpdate};

@@ -98,6 +98,9 @@ pub struct MockMmio {
     pub phy_err: u32,
     /// Every MMIO write, in order, as `(offset, value)`.
     pub write_log: Vec<(u32, u32)>,
+    /// Every MMIO read offset, in order — lets a test assert that a stage
+    /// touches exactly the registers it claims to.
+    pub read_log: Vec<u32>,
     /// Registers the mock does not model explicitly.
     pub regs: BTreeMap<u32, u32>,
     /// When true the AGC offset calibration never completes, so the bounded
@@ -125,6 +128,7 @@ impl MockMmio {
             obs_bus_1: 0,
             phy_err: 0,
             write_log: Vec::new(),
+            read_log: Vec::new(),
             regs: BTreeMap::new(),
             agc_cal_stuck: false,
         }
@@ -149,6 +153,7 @@ impl Default for MockMmio {
 
 impl Mmio for MockMmio {
     fn read32(&mut self, offset: u32) -> u32 {
+        self.read_log.push(offset);
         match offset {
             AR_SREV => self.srev,
             AR_PHY_CHIP_ID => self.phy_rev,
