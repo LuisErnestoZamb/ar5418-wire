@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# Never use -C target-cpu=native: the build host is a modern Mac, but the
+# target is a Core2 Duo T7400 (x86-64-v1, SSSE3 at most). .cargo/config.toml
+# pins target-cpu=x86-64 for x86_64-unknown-none; this workflow must not
+# override it.
+
+jobs:
+  gates:
+    name: fmt / clippy / test / no_std
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # Pinned to rust-toolchain.toml (1.98.1) so CI matches local gates.
+          toolchain: "1.98.1"
+          targets: x86_64-unknown-none
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test
+
+      - name: no_std check
+        # Proves the crate stays no_std (no accidental std dep/use). The
+        # x86_64-unknown-none target is installed above and .cargo/config.toml
+        # supplies the x86-64 baseline flags.
+        run: cargo check -p ath-wire --target x86_64-unknown-none
