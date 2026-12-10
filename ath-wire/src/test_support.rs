@@ -9,12 +9,13 @@ use crate::eeprom::{
 };
 use crate::platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
 use crate::regs::{
-    AR_CR, AR_CR_RXD, AR_CR_RXE, AR_DIAG_SW, AR_EEPROM_DEF_START, AR_EEPROM_MAGIC, AR_EEPROM_MAX,
-    AR_EEPROM_OFFSET, AR_EEPROM_S, AR_EEPROM_STATUS_DATA, AR_EEPROM_STATUS_DATA_ABSENT_ACCESS,
-    AR_EEPROM_STATUS_DATA_BUSY, AR_INTR_SYNC_CAUSE, AR_OBS_BUS_1, AR_PHY_AGC_CONTROL_CAL,
-    AR_PHY_CHIP_ID, AR_PHY_ERR, AR_RC, AR_RTC_RC, AR_RTC_RESET, AR_RTC_STATUS, AR_RX_DONE,
-    AR_RX_FILTER, AR_RX_FRAME_OK, AR_RX_RATE_S, AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXDP, AR_SREV,
-    AR_STA_ID1, AR9002_PHY_AGC_CONTROL, RX_STATUS0, RX_STATUS1, RX_STATUS2, RX_STATUS4, RX_STATUS8,
+    AR_CR, AR_CR_RXD, AR_CR_RXE, AR_DIAG_SW, AR_DMADBG_7, AR_EEPROM_DEF_START, AR_EEPROM_MAGIC,
+    AR_EEPROM_MAX, AR_EEPROM_OFFSET, AR_EEPROM_S, AR_EEPROM_STATUS_DATA,
+    AR_EEPROM_STATUS_DATA_ABSENT_ACCESS, AR_EEPROM_STATUS_DATA_BUSY, AR_INTR_SYNC_CAUSE,
+    AR_OBS_BUS_1, AR_PHY_AGC_CONTROL_CAL, AR_PHY_CHIP_ID, AR_PHY_ERR, AR_RC, AR_RTC_RC,
+    AR_RTC_RESET, AR_RTC_STATUS, AR_RX_DONE, AR_RX_FILTER, AR_RX_FRAME_OK, AR_RX_RATE_S,
+    AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXDP, AR_SREV, AR_STA_ID1, AR9002_PHY_AGC_CONTROL,
+    RX_STATUS0, RX_STATUS1, RX_STATUS2, RX_STATUS4, RX_STATUS8,
 };
 use crate::rx::{RX_DESC_BYTES, RX_DESC_WORDS, RX_FCS_LEN};
 
@@ -96,6 +97,12 @@ pub struct MockMmio {
     pub diag_sw: u32,
     pub obs_bus_1: u32,
     pub phy_err: u32,
+    /// MAC stuck detector: when non-zero, `AR_DMADBG_7` returns this value.
+    /// Used for testing MAC-wedged detection.
+    pub dmdbg_7: u32,
+    /// When set, the MAC ignores `AR_CR_RXD` and never clears `AR_CR_RXE`
+    /// — the failure mode `ath9k_hw_stopdmarecv` detects via `AR_DMADBG_7`.
+    pub mac_wedged: bool,
     /// Every MMIO write, in order, as `(offset, value)`.
     pub write_log: Vec<(u32, u32)>,
     /// Every MMIO read offset, in order — lets a test assert that a stage
@@ -127,6 +134,8 @@ impl MockMmio {
             diag_sw: 0,
             obs_bus_1: 0,
             phy_err: 0,
+            dmdbg_7: 0,
+            mac_wedged: false,
             write_log: Vec::new(),
             read_log: Vec::new(),
             regs: BTreeMap::new(),
@@ -175,6 +184,7 @@ impl Mmio for MockMmio {
             AR_DIAG_SW => self.diag_sw,
             AR_OBS_BUS_1 => self.obs_bus_1,
             AR_PHY_ERR => self.phy_err,
+            AR_DMADBG_7 => self.dmdbg_7,
             AR_EEPROM_STATUS_DATA => self.status,
             // The EEPROM window is `AR_EEPROM_OFFSET` plus the word index
             // scaled by `AR_EEPROM_S`; the AR5416 def image is at most
@@ -213,9 +223,9 @@ impl Mmio for MockMmio {
             AR_PHY_ERR => self.phy_err = value,
             // `AR_CR` is write-1-to-act: `AR_CR_RXE` enables RX and
             // `AR_CR_RXD` makes the MAC clear `AR_CR_RXE` (`reg.h:23-24`,
-            // `mac.c:706-712`).
+            // `mac.c:706-712`). A wedged MAC ignores `AR_CR_RXD`.
             AR_CR => {
-                if value & AR_CR_RXD != 0 {
+                if value & AR_CR_RXD != 0 && !self.mac_wedged {
                     self.cr &= !AR_CR_RXE;
                 } else if value & AR_CR_RXE != 0 {
                     self.cr |= AR_CR_RXE;

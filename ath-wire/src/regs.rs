@@ -208,9 +208,18 @@ pub const AR_MACMISC_MISC_OBS_BUS_MSB_S: u32 = 15;
 pub const AR_MACMISC_OBS_ENABLE: u32 = (AR_MACMISC_DMA_OBS_LINE_8 << AR_MACMISC_DMA_OBS_S)
     | (AR_MACMISC_MISC_OBS_BUS_1 << AR_MACMISC_MISC_OBS_BUS_MSB_S);
 
-/// `AR_RxIntrReq` (`mac.h:519`) — request an interrupt for this descriptor.
+/// `AR_RX_INTR_REQ` (`mac.h:519`) — request an interrupt for this descriptor.
 /// F2 polls, so the ring leaves it clear.
 pub const AR_RX_INTR_REQ: u32 = 0x0000_2000;
+
+/// `AR_DMADBG_7` (`reg.h:366`) — DMA debug register 7. While the MAC is
+/// wedged, the MAC status field (bits 10:4) reads `0x1c0`
+/// (`mac.c:713-721`).
+pub const AR_DMADBG_7: u32 = 0x00fc;
+/// MAC status field mask in `AR_DMADBG_7` (bits 10:4, `mac.c:713`).
+pub const AR_MC_STATUS: u32 = 0x0000_07F0;
+/// Stuck MAC status value: `mac_status == 0x1c0` (`mac.c:713-715`).
+pub const AR_MC_STATUS_STUCK: u32 = 0x1C0;
 /// `AR_BufLen` (`ar9002_mac.c:20`) — RX buffer length field in `ds_ctl1`
 /// (`ath9k_hw_setuprxdesc`, `ar9002_mac.c:406-417`).
 pub const AR_BUF_LEN: u32 = 0x0000_0FFF;

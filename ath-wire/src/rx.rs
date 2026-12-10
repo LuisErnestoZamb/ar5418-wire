@@ -28,14 +28,14 @@ use crate::error::Error;
 use crate::platform::{Delay, DmaDir, Mmio, RxDma};
 use crate::regs::{
     AH_TIME_QUANTUM_US, AH_WAIT_TIMEOUT_US, AR_BUF_LEN, AR_CR, AR_CR_RXD, AR_CR_RXE, AR_DATA_LEN,
-    AR_DIAG_RX_ABORT, AR_DIAG_RX_DIS, AR_DIAG_SW, AR_MACMISC, AR_MACMISC_OBS_ENABLE, AR_OBS_BUS_1,
-    AR_OBS_BUS_1_RX_STATE, AR_PHY_ERR, AR_RX_CRC_ERR, AR_RX_DONE, AR_RX_ERRORS, AR_RX_FILTER,
-    AR_RX_FILTER_BCAST, AR_RX_FILTER_BEACON, AR_RX_FILTER_MCAST, AR_RX_FILTER_UCAST,
-    AR_RX_FRAME_OK, AR_RX_MORE, AR_RX_PHY_ERR, AR_RX_POST_DELIM_CRC_ERR, AR_RX_RATE,
-    AR_RX_RATE_INVALID, AR_RX_RATE_S, AR_RX_RSSI_COMBINED, AR_RX_RSSI_COMBINED_S, AR_RXCFG,
-    AR_RXCFG_DMASZ_128B, AR_RXCFG_DMASZ_MASK, AR_RXCFG_ZLFDMA, AR_RXDP, ATH9K_RSSI_BAD,
-    RX_DESC_CTL0, RX_DESC_CTL1, RX_DESC_DATA, RX_DESC_LINK, RX_STATUS0, RX_STATUS1, RX_STATUS2,
-    RX_STATUS4, RX_STATUS8,
+    AR_DIAG_RX_ABORT, AR_DIAG_RX_DIS, AR_DIAG_SW, AR_DMADBG_7, AR_MACMISC, AR_MACMISC_OBS_ENABLE,
+    AR_MC_STATUS, AR_MC_STATUS_STUCK, AR_OBS_BUS_1, AR_OBS_BUS_1_RX_STATE, AR_PHY_ERR,
+    AR_RX_CRC_ERR, AR_RX_DONE, AR_RX_ERRORS, AR_RX_FILTER, AR_RX_FILTER_BCAST, AR_RX_FILTER_BEACON,
+    AR_RX_FILTER_MCAST, AR_RX_FILTER_UCAST, AR_RX_FRAME_OK, AR_RX_MORE, AR_RX_PHY_ERR,
+    AR_RX_POST_DELIM_CRC_ERR, AR_RX_RATE, AR_RX_RATE_INVALID, AR_RX_RATE_S, AR_RX_RSSI_COMBINED,
+    AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXCFG_DMASZ_128B, AR_RXCFG_DMASZ_MASK, AR_RXCFG_ZLFDMA,
+    AR_RXDP, ATH9K_RSSI_BAD, RX_DESC_CTL0, RX_DESC_CTL1, RX_DESC_DATA, RX_DESC_LINK, RX_STATUS0,
+    RX_STATUS1, RX_STATUS2, RX_STATUS4, RX_STATUS8,
 };
 
 /// `sizeof(struct ar5416_desc)` (`mac.h:276-316`): the descriptor stride the
@@ -232,6 +232,14 @@ impl<R: RxDma> RxRing<R> {
     /// returns; this driver leaves the RX block asserted so the hardware
     /// cannot keep writing into a ring the driver no longer trusts. The
     /// caller must reset the chip.
+    ///
+    /// Additionally checks `AR_DMADBG_7` for stuck MAC detection: upstream
+    /// samples the MAC status field (`AR_DMADBG_7 & 0x7f0`) on **every**
+    /// poll quantum while waiting for `AR_CR_RXE` to drop, and after two
+    /// consecutive reads of `0x1c0` reports a wedged MAC and asks for a
+    /// chip reset (`mac.c:713-721`; the check is pre-9300 only, which the
+    /// AR5418 is). This port returns `Error::MacStuck` in that case —
+    /// deciding to reset stays with the kernel, which owns the chip.
     pub fn stop<M: Mmio, D: Delay>(&mut self, mmio: &mut M, delay: &mut D) -> Result<(), Error> {
         if !self.started {
             return Ok(());
@@ -252,10 +260,21 @@ impl<R: RxDma> RxRing<R> {
         mmio.write32(AR_CR, AR_CR_RXD);
 
         let mut waited = 0u32;
+        // `ath9k_hw_stopdmarecv` samples the MAC status field on every
+        // quantum (`mac.c:713-721`): two consecutive reads of `0x1c0`
+        // mean the MAC is wedged — it will never clear `AR_CR_RXE`, so
+        // waiting on would burn the full timeout for nothing.
+        let mut last_mac_status = 0u32;
         while mmio.read32(AR_CR) & AR_CR_RXE != 0 {
             if waited >= self.timeout_us {
                 return Err(Error::RxStopTimeout);
             }
+            let dmdbg = mmio.read32(AR_DMADBG_7);
+            let mac_status = dmdbg & AR_MC_STATUS;
+            if mac_status == AR_MC_STATUS_STUCK && mac_status == last_mac_status {
+                return Err(Error::MacStuck { status: dmdbg });
+            }
+            last_mac_status = mac_status;
             delay.delay_us(AH_TIME_QUANTUM_US);
             waited = waited.saturating_add(AH_TIME_QUANTUM_US);
         }
@@ -742,5 +761,56 @@ mod tests {
             0,
             "the RX block must stay asserted after a failed stop"
         );
+    }
+
+    #[test]
+    fn stop_reports_a_stuck_mac_after_two_consecutive_reads() {
+        // `ath9k_hw_stopdmarecv` (`mac.c:713-721`): a wedged MAC never
+        // clears `AR_CR_RXE` and `AR_DMADBG_7 & 0x7f0` reads `0x1c0`
+        // twice in a row; the port reports `Error::MacStuck` so the
+        // kernel can decide on a chip reset.
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio {
+            dmdbg_7: AR_MC_STATUS_STUCK,
+            mac_wedged: true,
+            ..MockMmio::default()
+        };
+        let mut delay = MockDelay::default();
+        ring.start(&mut mmio).unwrap();
+
+        let err = ring.stop(&mut mmio, &mut delay).unwrap_err();
+        assert_eq!(
+            err,
+            Error::MacStuck {
+                status: AR_MC_STATUS_STUCK
+            }
+        );
+        // Detected on the second quantum, not after the full timeout.
+        assert!(delay.total_us < 1_000);
+        assert_ne!(
+            mmio.diag_sw & (AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT),
+            0,
+            "the RX block must stay asserted after a stuck MAC"
+        );
+    }
+
+    #[test]
+    fn stop_still_times_out_when_the_mac_is_wedged_but_not_stuck() {
+        // The MAC ignores `AR_CR_RXD` but `AR_DMADBG_7 & 0x7f0` never
+        // reads `0x1c0`: upstream keeps waiting and reports a plain
+        // DMA-stop failure (`mac.c:713-721` — the stuck value is checked
+        // against `last_mac_status`).
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio {
+            dmdbg_7: 0x0000_0140,
+            mac_wedged: true,
+            ..MockMmio::default()
+        };
+        let mut delay = MockDelay::default();
+        ring.start(&mut mmio).unwrap();
+
+        let err = ring.stop(&mut mmio, &mut delay).unwrap_err();
+        assert_eq!(err, Error::RxStopTimeout);
+        assert!(delay.total_us >= 1_000);
     }
 }

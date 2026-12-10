@@ -198,10 +198,11 @@ masks and the modal calibration bytes cannot be mixed up by the caller.
 - **Regulatory filtering** is not applied: `regDmn` words are logged raw;
   channel restriction by domain is deferred until association.
 - **Fragmentation/AMPDU**: fragments are dropped, aggregation is a non-goal.
-- **No wedged-MAC detection**: upstream watches `AR_DMADBG_7` while stopping
-  the DMA and asks for a chip reset when the MAC is stuck
-  (`mac.c:713-721`). The crate only reports `Error::RxStopTimeout`; the
-  kernel decides whether to reset.
+- **Wedged-MAC detection**: `RxRing::stop` samples `AR_DMADBG_7 & 0x7f0`
+  on every poll quantum (`mac.c:713-721`) and returns `Error::MacStuck`
+  after two consecutive `0x1c0` reads; it still leaves
+  `AR_DIAG_RX_DIS|RX_ABORT` asserted, and the kernel decides whether to
+  reset the chip.
 - **MIB counters and ANI reset** are not programmed
   (`ath9k_hw_startpcureceive`, `mac.c:675-682`); they belong to the ANI
   subsystem, which is not ported.
