@@ -72,6 +72,13 @@ pub enum Error {
     InvalidChannel { freq_mhz: u16 },
     /// The AGC offset calibration did not complete before the deadline.
     PhyCalTimeout,
+    /// Channel is denied by regulatory domain (TX path).
+    RegDomainDeny {
+        channel: u8,
+        domain: crate::regdom::RegDomain,
+    },
+    /// MAC is stuck during RX stop (AR_DMADBG_7 status).
+    MacStuck { status: u32 },
 }
 
 impl fmt::Display for Error {
@@ -137,6 +144,19 @@ impl fmt::Display for Error {
             }
             Error::PhyCalTimeout => {
                 f.write_str("AGC offset calibration did not complete before the deadline")
+            }
+            Error::RegDomainDeny { channel, domain } => {
+                write!(
+                    f,
+                    "regulatory domain {} denies TX on channel {}",
+                    domain, channel
+                )
+            }
+            Error::MacStuck { status } => {
+                write!(
+                    f,
+                    "MAC stuck during RX stop, AR_DMADBG_7 status = {status:#x}"
+                )
             }
         }
     }
