@@ -170,7 +170,7 @@ pub use pci::{PciId, is_target, mem_bar_address};
 pub use phy::{Phy, PhyConfig, PhyMode};
 pub use platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
 pub use probe::{DeviceInfo, IdentityInfo, ProbeConfig, probe, probe_identity_only};
-pub use regdom::{RegDomain, RegulatoryDomain};
+pub use regdom::{ChannelFlags, RegDomain, RegulatoryDomain};
 pub use regs::{MacRevision, decode_srev};
 pub use rx::{RxConfig, RxFrameInfo, RxRing, RxStats, SCAN_RX_FILTER};
 pub use scan::{BssEntry, MAX_BSS, ScanCache, ScanUpdate};

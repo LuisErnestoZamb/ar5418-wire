@@ -18,10 +18,11 @@
 
 use core::fmt;
 
-use crate::channel::Bands;
+use crate::channel::{Bands, Channel};
 use crate::eeprom::{EepromInfo, read_def_eeprom};
 use crate::error::{Error, ResetStage};
 use crate::pci::{PciId, enable_memory_and_bus_master, enable_memory_space, is_target, read_id};
+use crate::regdom::{RegDomain, RegulatoryDomain};
 
 use crate::platform::{Delay, Mmio, PciConfig};
 use crate::regs::{
@@ -64,6 +65,10 @@ pub struct DeviceInfo {
     pub eeprom: EepromInfo,
     /// Bands decoded from `opCapFlags`.
     pub bands: Bands,
+    /// Regulatory domain decoded from the EEPROM `regDmn[2]` words
+    /// (`EEP_REG_0` gates channels, `hw.c:2493-2494`; see
+    /// [`crate::regdom`]).
+    pub regulatory: RegulatoryDomain,
 }
 
 impl DeviceInfo {
@@ -75,6 +80,22 @@ impl DeviceInfo {
     /// 5 GHz channels when supported.
     pub fn channels_5ghz(&self) -> &'static [crate::channel::Channel] {
         self.bands.channels_5ghz()
+    }
+
+    /// The decoded regulatory domain class (`regDmn[0]`).
+    pub const fn reg_domain(&self) -> RegDomain {
+        self.regulatory.domain
+    }
+
+    /// True when the card supports `channel` in some band *and* the
+    /// regulatory domain allows **TX** on it (NO_IR/DFS/unknown all deny).
+    pub fn tx_allowed(&self, channel: &Channel) -> bool {
+        let supported = if channel.band == crate::channel::Band::Ghz2 {
+            self.bands.has_2ghz
+        } else {
+            self.bands.has_5ghz
+        };
+        supported && self.regulatory.domain.allows_channel(channel)
     }
 }
 
@@ -241,6 +262,7 @@ pub fn probe<P: PciConfig, M: Mmio, D: Delay>(
         pci: pci_id,
         revision,
         phy_rev,
+        regulatory: RegulatoryDomain::from_eeprom(&eeprom.base),
         eeprom,
         bands,
     })

@@ -37,6 +37,7 @@
 //!
 //! See `DESIGN.md` for how this slices into F2.
 
+use crate::channel::Channel;
 use crate::eeprom::ModalCal;
 use crate::error::Error;
 use crate::phy_initvals::{
@@ -44,6 +45,7 @@ use crate::phy_initvals::{
     AR5416_BANK7, AR5416_BB_RF_GAIN, AR5416_COMMON, AR5416_MODES,
 };
 use crate::platform::{Delay, Mmio};
+use crate::regdom::RegDomain;
 use crate::regs::{
     AH_TIME_QUANTUM_US, AR_2040_JOINED_RX_CLEAR, AR_2040_MODE, AR_CST, AR_CST_TIMEOUT_LIMIT_S,
     AR_DIAG_RX_ABORT, AR_DIAG_RX_DIS, AR_DIAG_SW, AR_GTXTO, AR_GTXTO_TIMEOUT_LIMIT_S,
@@ -138,6 +140,9 @@ pub struct PhyConfig {
     pub eep_minor_rev: u16,
     /// Per-band analog calibration bits.
     pub modal: ModalCal,
+    /// Regulatory domain from the EEPROM `regDmn[0]` (`hw.c:2493-2494`);
+    /// gates the TX channel switch ([`Phy::set_channel_checked`]).
+    pub reg_domain: RegDomain,
 }
 
 impl PhyConfig {
@@ -154,6 +159,7 @@ impl PhyConfig {
             mac_rev: info.revision.revision,
             eep_minor_rev: info.eeprom.base.version_minor(),
             modal: info.eeprom.modal,
+            reg_domain: info.regulatory.domain,
         }
     }
 }
@@ -513,6 +519,29 @@ impl Phy {
         Ok(())
     }
 
+    /// TX-channel switch with the regulatory gate applied.
+    ///
+    /// [`Phy::set_channel`] itself stays ungated because the same synthesizer
+    /// programming is used for passive RX (scanning NO_IR/DFS channels is
+    /// legal; transmitting on them is not). The TX path must call this
+    /// instead: it resolves `freq_mhz` to a [`Channel`], asks the EEPROM
+    /// domain whether TX is allowed (`regd.c:385-401,403-432`) and fails
+    /// closed with [`Error::RegDomainDeny`] — an unknown domain denies every
+    /// channel.
+    pub fn set_channel_checked<M: Mmio>(
+        &mut self,
+        mmio: &mut M,
+        freq_mhz: u16,
+    ) -> Result<(), Error> {
+        match Channel::from_freq_mhz(freq_mhz) {
+            Some(ch) if !self.config.reg_domain.allows_channel(&ch) => Err(Error::RegDomainDeny {
+                channel: ch.ieee,
+                domain: self.config.reg_domain,
+            }),
+            _ => self.set_channel(mmio, freq_mhz),
+        }
+    }
+
     /// `ar5008_hw_init_bb` (`ar5008_phy.c:578-588`).
     ///
     /// Enables the baseband and waits the synthesizer delay.
@@ -620,6 +649,7 @@ mod tests {
                 ob_2g: 7,
                 db_2g: 9,
             },
+            reg_domain: RegDomain::Us,
         }
     }
 
@@ -937,6 +967,64 @@ mod tests {
             phy.set_channel(&mut mmio, 5181),
             Err(Error::InvalidChannel { freq_mhz: 5181 })
         );
+    }
+
+    #[test]
+    fn set_channel_checked_enforces_the_regulatory_domain() {
+        // US domain (the test config): ch 6 OK, ch 12 NO_IR, ch 52 DFS,
+        // ch 14 not in domain — all denied before any synthesizer write.
+        let mut phy = new_phy(PhyMode::G2Ht20);
+        let mut mmio = MockMmio::default();
+        phy.set_channel_checked(&mut mmio, 2437).unwrap();
+        assert!(
+            mmio.writes()
+                .iter()
+                .any(|(r, _)| *r == crate::regs::phy_reg(0x37))
+        );
+
+        // (US domain denies ch 12/14 NO_IR and ch 52 DFS; ch 149 @5745 is allowed.)
+        for (freq, ch) in [(2467u16, 12u8), (2484, 14), (5260, 52)] {
+            let mut phy = new_phy(PhyMode::G2Ht20);
+            let mut mmio = MockMmio::default();
+            assert_eq!(
+                phy.set_channel_checked(&mut mmio, freq),
+                Err(Error::RegDomainDeny {
+                    channel: ch,
+                    domain: RegDomain::Us
+                })
+            );
+            // Fail closed: nothing reached the synthesizer register.
+            assert!(
+                !mmio
+                    .writes()
+                    .iter()
+                    .any(|(r, _)| *r == crate::regs::phy_reg(0x37))
+            );
+        }
+
+        // Unknown domain denies everything, even channel 1.
+        let mut phy = Phy::new(PhyConfig {
+            reg_domain: RegDomain::Unknown,
+            ..config(PhyMode::G2Ht20)
+        });
+        let mut mmio = MockMmio::default();
+        assert!(matches!(
+            phy.set_channel_checked(&mut mmio, 2412),
+            Err(Error::RegDomainDeny {
+                channel: 1,
+                domain: RegDomain::Unknown
+            })
+        ));
+
+        // But the raw RX-path switch stays available for passive scans.
+        let mut phy = new_phy(PhyMode::G2Ht20);
+        let mut mmio = MockMmio::default();
+        phy.set_channel(&mut mmio, 2467).unwrap();
+
+        // And an allowed 5 GHz channel passes the gate in US domain.
+        let mut phy = new_phy(PhyMode::G5Ht20);
+        let mut mmio = MockMmio::default();
+        phy.set_channel_checked(&mut mmio, 5745).unwrap();
     }
 
     #[test]

@@ -268,6 +268,18 @@ pub static CHANNELS_5GHZ: [Channel; 24] = [
     },
 ];
 
+impl Channel {
+    /// Find the supported channel with centre frequency `freq_mhz`
+    /// (linear scan over [`CHANNELS_2GHZ`] / [`CHANNELS_5GHZ`]).
+    pub fn from_freq_mhz(freq_mhz: u16) -> Option<Channel> {
+        CHANNELS_2GHZ
+            .iter()
+            .chain(CHANNELS_5GHZ.iter())
+            .find(|c| c.freq_mhz == freq_mhz)
+            .copied()
+    }
+}
+
 /// Band capability decoded from EEPROM `opCapFlags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Bands {

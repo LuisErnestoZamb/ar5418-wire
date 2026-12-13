@@ -229,12 +229,24 @@ restore_chainmask`, with the board-value steps skipped when no
 - **Buffer size**: 1926 bytes (`IEEE80211_MAX_MPDU_LEN / 2`); the AR5416 has
   `ATH9K_HW_CAP_4KB_SPLITTRANS` (`hw.c:2600-2603`), so neither the buffers
   nor the descriptors need 4 KiB alignment.
-- **Regulatory filtering** is applied in [`crate::regdom`] (F3): `regDmn[0]`
-  is decoded per `ath/regd.h` `ctl_group` (CTL_FCC=0x10, CTL_ETSI=0x30,
-  CTL_MKK=0x40, CTRY_DEFAULT=0x0000) with the world-SKU and country-ERD
-  masks (`regd.h:40-45`), and channel gating enforces NO_IR (2.4 GHz 12-13,
-  `regd.c:385-401`) and DFS (5260-5700 MHz, `regd.c:257-264,403-432`).
-  Unknown domains fail closed (deny all).
+- **Regulatory filtering** is applied in [`crate::regdom`] (F3): both EEPROM
+  `regDmn[2]` words are decoded, but only `regDmn[0]` gates channels —
+  exactly like upstream (`EEP_REG_0`, `eeprom_def.c:352-353`;
+  `current_rd`, `hw.c:2493-2494`; `regDmn[1]` is informational,
+  `eeprom_def.c:228`). `RegDomain::from_regdmn0` implements
+  `ath_regd_get_eepromRD`/`is_wwr_sku` (`regd.c:195-207`): world SKUs
+  (0x60-0x6F, `regd.h:44-45`), `CTRY_DEFAULT` → World, `CTL_FCC`/`CTL_ETSI`/
+  `CTL_MKK` (`regd.h:26-28`), and `COUNTRY_ERD_FLAG` (0x8000) decodes to
+  Unknown because the `allCountries` table is not ported — **fail closed**.
+  Channel gating enforces DFS NO_IR on 5260-5700 MHz unconditionally
+  (`ath_is_radar_freq`, `regd.c:257-264`; `ath_reg_apply_radar_flags`,
+  `regd.c:403-432`), NO_IR on 2.4 GHz 12-14 for world/FCC
+  (`ath_reg_apply_ir_flags` driver branch, `regd.c:385-401`) while ETSI
+  keeps 1-13 and MKK keeps 1-14, and no UNII-2e/3 above ch 64 outside FCC.
+  TX goes through `Phy::set_channel_checked` /
+  `DeviceInfo::tx_allowed`, which return `Error::RegDomainDeny` on a denied
+  channel before any synthesizer write; the raw `Phy::set_channel` stays
+  available for passive RX scans. Unknown domains deny all TX.
 - **Fragmentation/AMPDU**: fragments are dropped, aggregation is a non-goal.
 - **Wedged-MAC detection**: `RxRing::stop` samples `AR_DMADBG_7 & 0x7f0`
   on every poll quantum (`mac.c:713-721`) and returns `Error::MacStuck`
@@ -245,7 +257,7 @@ restore_chainmask`, with the board-value steps skipped when no
 
 ## Verification status
 
-Host: `cargo test` (161 tests), `fmt --check`, `clippy -D warnings`,
+Host: `cargo test` (162 tests), `fmt --check`, `clippy -D warnings`,
 `cargo check --target x86_64-unknown-none`. Hardware: **pending** — QEMU does
 not emulate AR5418; F1 acceptance is the log line on the MacBook2,1 and F2
 acceptance is a non-zero beacon/scan counter on real hardware.
