@@ -190,7 +190,7 @@ impl Mmio for MockMmio {
             // real MMIO registers, so they must not fall into the EEPROM arm.
             AR_INTR_SYNC_ENABLE | AR_INTR_SYNC_MASK | AR_INTR_ASYNC_CAUSE | AR_INTR_ASYNC_MASK
             | AR_INTR_ASYNC_ENABLE => self.regs.get(&offset).copied().unwrap_or(0),
-            AR_STA_ID1 => 0,
+            AR_STA_ID1 => self.regs.get(&AR_STA_ID1).copied().unwrap_or(0),
             AR_RC => 0,
             AR_RXDP => self.rxdp,
             AR_RXCFG => self.rxcfg,

@@ -32,7 +32,8 @@ use crate::regs::{
     AR_DIAG_RX_ABORT, AR_DIAG_RX_DIS, AR_DIAG_SW, AR_DMADBG_7, AR_MACMISC, AR_MACMISC_OBS_ENABLE,
     AR_MC_STATUS, AR_MC_STATUS_STUCK, AR_OBS_BUS_1, AR_OBS_BUS_1_RX_STATE, AR_PHY_ERR,
     AR_RX_CRC_ERR, AR_RX_DONE, AR_RX_ERRORS, AR_RX_FILTER, AR_RX_FILTER_BCAST, AR_RX_FILTER_BEACON,
-    AR_RX_FILTER_MCAST, AR_RX_FILTER_UCAST, AR_RX_FRAME_OK, AR_RX_INTR_REQ, AR_RX_MORE,
+    AR_RX_FILTER_CONTROL, AR_RX_FILTER_MCAST, AR_RX_FILTER_PHYERR, AR_RX_FILTER_PROBEREQ,
+    AR_RX_FILTER_PROM, AR_RX_FILTER_UCAST, AR_RX_FRAME_OK, AR_RX_INTR_REQ, AR_RX_MORE,
     AR_RX_PHY_ERR, AR_RX_POST_DELIM_CRC_ERR, AR_RX_RATE, AR_RX_RATE_INVALID, AR_RX_RATE_S,
     AR_RX_RSSI_ANT00, AR_RX_RSSI_ANT00_S, AR_RX_RSSI_ANT01, AR_RX_RSSI_ANT01_S, AR_RX_RSSI_ANT02,
     AR_RX_RSSI_ANT02_S, AR_RX_RSSI_COMBINED, AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXCFG_DMASZ_128B,
@@ -71,6 +72,24 @@ const MIN_FRAME_LEN: usize = 10;
 /// (`recv.c:402-407`).
 pub const SCAN_RX_FILTER: u32 =
     AR_RX_FILTER_UCAST | AR_RX_FILTER_MCAST | AR_RX_FILTER_BCAST | AR_RX_FILTER_BEACON;
+
+/// Receive filter for monitor mode: everything, including probe requests.
+///
+/// `ath_calcrxfilter` (`recv.c:375-438`) sets `ATH9K_RX_FILTER_PROM` when
+/// `ah->is_monitoring` (`recv.c:391-392`) and `ATH9K_RX_FILTER_PROBEREQ`
+/// when the interface has `FIF_PROBE_REQ` (`recv.c:386-387`) — i.e. the
+/// PROBEREQ bit (`mac.h:649`) accepts probe *requests* (AP/monitor side).
+/// Probe *responses* to a scanning station arrive through the BEACON bit,
+/// which mac80211 maps from `FIF_BCN_PRBRESP_PROMISC` (`recv.c:402-407`),
+/// so [`SCAN_RX_FILTER`] already receives them.
+pub const MONITOR_RX_FILTER: u32 = AR_RX_FILTER_UCAST
+    | AR_RX_FILTER_MCAST
+    | AR_RX_FILTER_BCAST
+    | AR_RX_FILTER_CONTROL
+    | AR_RX_FILTER_BEACON
+    | AR_RX_FILTER_PROM
+    | AR_RX_FILTER_PROBEREQ
+    | AR_RX_FILTER_PHYERR;
 
 /// RX ring sizing and bounded-wait configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

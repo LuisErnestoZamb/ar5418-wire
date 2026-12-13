@@ -43,7 +43,8 @@
 //! | `ath9k/ani.c` | `db4ff8464619881a728f093daa347afa7edc8ee1c9bfeb2086f0ca95f34e5663` | ANI level tables, ANI control/monitor, ANI reset |
 //! | `ath9k/common.c` | `10e4c464733608e1982847eef6eb5e749222b84dd434488da59d8b1ca2edf96e` | `rxs->signal = ah->noise + rs_rssi` |
 //! | `ath9k/calib.c` | `f4ae3ffbada0ea19a19cd88dec90ab592fb793fcd16bbabfbf1dbc6aba9674e6` | NF calibration, `ath9k_hw_getchan_noise` |
-//! | `ath/reg.h` | `e719ccdd6f97dd727f158573a8a1ee20ca232acdf4564448514a2494a2a38464` | `AR_STA_ID1` (shared MAC register) |
+//! | `ath/reg.h` | `e719ccdd6f97dd727f158573a8a1ee20ca232acdf4564448514a2494a2a38464` | `AR_STA_ID0/1`, `AR_BSSMSK*` (shared MAC registers) |
+//! | `ath/hw.c` | `179d6c0e50c243fa9ac54169954c3a48a152b0b0a917cc8577923cb5748fc4a0` | `ath_hw_setbssidmask` (STA_ID0/1 + BSSID mask write) |
 //! | `ath/regd.h` | `17ddca22d3e35d396cc6dc9005f364157dc34937d609156c80c48d37c7afc73f` | regulatory domain enum (CTL_FCC/CTL_MKK/CTL_ETSI), SKU masks |
 //! | `ath/regd.c` | `928582bfaa3d72574eb40a69e6bc8f268ff7d37f87de805ec21c2c24beedc5c4` | regulatory domain initialization, NO_IR/DFS channel flags |
 //! | `ath/regd_common.h` | `95eca0ec1ab9e7ea248b4b9cc4ad3081cc9f61eb036e7faa9959acb49b356941` | `EnumRd` values (FCC1_FCCA=0x10, ETSI4_WORLD=0x30, MKK1_MKKA=0x40, …) |
@@ -68,6 +69,7 @@
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/common.c`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/calib.c`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/reg.h`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/hw.c`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/regd.h`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/regd.c`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/regd_common.h`
@@ -150,6 +152,7 @@ pub mod regdom;
 pub mod regs;
 pub mod rx;
 pub mod scan;
+pub mod sta;
 pub mod tx;
 pub mod wlan;
 
@@ -176,7 +179,8 @@ pub use platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
 pub use probe::{DeviceInfo, IdentityInfo, ProbeConfig, probe, probe_identity_only};
 pub use regdom::{ChannelFlags, RegDomain, RegulatoryDomain};
 pub use regs::{MacRevision, decode_srev};
-pub use rx::{RxConfig, RxFrameInfo, RxRing, RxStats, SCAN_RX_FILTER};
+pub use rx::{MONITOR_RX_FILTER, RxConfig, RxFrameInfo, RxRing, RxStats, SCAN_RX_FILTER};
 pub use scan::{BssEntry, MAX_BSS, ScanCache, ScanUpdate};
+pub use sta::{STA_ID1_HIGH_STA, program_station_mac};
 pub use tx::{TxConfig, TxDma, TxError, TxRing, TxStats, TxStatus};
 pub use wlan::{BeaconInfo, FrameError, RsnInfo, Ssid};

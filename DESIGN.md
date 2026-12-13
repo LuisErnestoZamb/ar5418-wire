@@ -179,6 +179,31 @@ restore_chainmask`, with the board-value steps skipped when no
 
 - **TX power / OLC / IQ calibration**: TX-only, belongs to F3.
 
+## What F3 does (TX probe)
+
+- **Frame build** (`frame.rs`): `ProbeRequest::build` emits a byte-exact
+  802.11 probe request (fc, duration, DA=broadcast, SA=own MAC, BSSID=
+  broadcast, seq, SSID IE — wildcard or directed); host tests compare the
+  exact bytes.
+- **TX ring** (`tx.rs`): `TxDma` trait + `TxRing` (descriptor layout
+  `struct ar5416_desc` `mac.h:276-316`, `ath9k_hw_set_txdesc`
+  `ar9002_mac.c`), `submit`/`send_probe_request`/`poll`/`flush`/`stop` with
+  bounded waits and `TxError::TxRingFull` fail-closed. `AR_TX_INTR_REQ`
+  (`mac.h`) / `AR_NO_ACK` (`xmit.c`) are set per descriptor.
+- **Own-MAC programming** (`sta.rs`): `program_station_mac` ports
+  `ath_hw_setbssidmask` (`ath/hw.c:118-130`) — `AR_STA_ID0 = le32(mac[0..4])`,
+  `AR_STA_ID1` keeps high bits and takes `le16(mac[4..6])` — combined with
+  the reset-time mode bits (`hw.c:1713-1717,1917,1268-1294`): station sets
+  `KSRCH_MODE | RTS_USE_DEF | CRPT_MIC_ENABLE | MCAST_KSRCH`, clears
+  `STA_AP | ADHOC`, optional `BASE_RATE_11B` preserve. All-ones BSSID mask
+  for a single-BSS station. This is what lets `AR_RX_FILTER_UCAST` accept
+  frames addressed to us.
+- **RX filter for the probe exchange**: [`SCAN_RX_FILTER`] already receives
+  probe *responses* — mac80211 maps `FIF_BCN_PRBRESP_PROMISC` to the BEACON
+  bit (`recv.c:402-407`). `ATH9K_RX_FILTER_PROBEREQ` (`mac.h:649`) is the
+  *probe-request* bit (`recv.c:386-387`, `FIF_PROBE_REQ`), exposed via
+  [`MONITOR_RX_FILTER`] for the monitor-mode question (issue #14).
+
 ## Deviations from Linux (deliberate, fail-closed)
 
 - Invalid MAC → `Error::BadMac`, never a random MAC (`hw.c:486-511` fallback).
@@ -209,6 +234,12 @@ restore_chainmask`, with the board-value steps skipped when no
 
 ## Risks / open items for F3+
 
+- **TX power calibration is not ported** (spec §8 risk): `set_txpower`,
+  OLC and TX IQ calibration are TX-only and stay unported. A probe request
+  can be emitted with wrong power and get no answer for that reason, not
+  for a software bug — on real hardware, if F3 shows no probe responses,
+  first check the EEPROM power table / `set_board_values` path and the
+  regulatory gate ([`Phy::set_channel_checked`]), then suspect TX power.
 - **Real-hardware reception is still unproven.** The static PHY slice, the
   dynamic PHY (`ani.rs`) and the ring/parse/cache logic are all ported and
   host-tested, but QEMU does not emulate the AR5418, so a real beacon
@@ -263,7 +294,7 @@ restore_chainmask`, with the board-value steps skipped when no
 
 ## Verification status
 
-Host: `cargo test` (171 tests), `fmt --check`, `clippy -D warnings`,
+Host: `cargo test` (173 tests), `fmt --check`, `clippy -D warnings`,
 `cargo check --target x86_64-unknown-none`. Hardware: **pending** — QEMU does
 not emulate AR5418; F1 acceptance is the log line on the MacBook2,1 and F2
 acceptance is a non-zero beacon/scan counter on real hardware.

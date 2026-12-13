@@ -177,10 +177,33 @@ pub const AR_INTR_SYNC_DEFAULT: u32 = AR_INTR_SYNC_HOST1_FATAL
     | AR_INTR_SYNC_LOCAL_TIMEOUT
     | AR_INTR_SYNC_MAC_SLEEP_ACCESS;
 
+/// `AR_STA_ID0` (`ath/reg.h:26` — shared MAC register, not ath9k/reg.h).
+pub const AR_STA_ID0: u32 = 0x8000;
 /// `AR_STA_ID1` (`ath/reg.h:27` — shared MAC register, not ath9k/reg.h).
 pub const AR_STA_ID1: u32 = 0x8004;
+/// `AR_STA_ID1_SADH_MASK` (`ath/reg.h:28`) — low 16 bits of STA_ID1 are the
+/// second half of the MAC address.
+pub const AR_STA_ID1_SADH_MASK: u32 = 0x0000_FFFF;
 /// `AR_STA_ID1_PWR_SAV` (`reg.h:1621`).
 pub const AR_STA_ID1_PWR_SAV: u32 = 0x0004_0000;
+/// `AR_STA_ID1_STA_AP` (`reg.h:1619`).
+pub const AR_STA_ID1_STA_AP: u32 = 0x0001_0000;
+/// `AR_STA_ID1_ADHOC` (`reg.h:1620`).
+pub const AR_STA_ID1_ADHOC: u32 = 0x0002_0000;
+/// `AR_STA_ID1_RTS_USE_DEF` (`reg.h:1627`).
+pub const AR_STA_ID1_RTS_USE_DEF: u32 = 0x0080_0000;
+/// `AR_STA_ID1_BASE_RATE_11B` (`reg.h:1629`).
+pub const AR_STA_ID1_BASE_RATE_11B: u32 = 0x0200_0000;
+/// `AR_STA_ID1_CRPT_MIC_ENABLE` (`reg.h:1631`).
+pub const AR_STA_ID1_CRPT_MIC_ENABLE: u32 = 0x0800_0000;
+/// `AR_STA_ID1_KSRCH_MODE` (`reg.h:1632`).
+pub const AR_STA_ID1_KSRCH_MODE: u32 = 0x1000_0000;
+/// `AR_STA_ID1_MCAST_KSRCH` (`reg.h:1635`).
+pub const AR_STA_ID1_MCAST_KSRCH: u32 = 0x8000_0000;
+/// `AR_BSSMSKL` (`ath/reg.h:31`).
+pub const AR_BSSMSKL: u32 = 0x80E0;
+/// `AR_BSSMSKU` (`ath/reg.h:32`).
+pub const AR_BSSMSKU: u32 = 0x80E4;
 
 /// `AR_PHY_CHIP_ID` (`phy.h:43`) — PHY revision register read after wake.
 pub const AR_PHY_CHIP_ID: u32 = 0x9818;
@@ -314,6 +337,8 @@ pub const AR_RX_FILTER_BCAST: u32 = 0x0000_0004;
 pub const AR_RX_FILTER_CONTROL: u32 = 0x0000_0008;
 /// `ATH9K_RX_FILTER_BEACON` (`mac.h:647`).
 pub const AR_RX_FILTER_BEACON: u32 = 0x0000_0010;
+/// `ATH9K_RX_FILTER_PROM` (`mac.h:645`) — promiscuous (monitor mode).
+pub const AR_RX_FILTER_PROM: u32 = 0x0000_0020;
 /// `ATH9K_RX_FILTER_PROBEREQ` (`mac.h:649`).
 pub const AR_RX_FILTER_PROBEREQ: u32 = 0x0000_0080;
 /// `ATH9K_RX_FILTER_PHYERR` (`mac.h:650`).
