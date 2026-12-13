@@ -981,11 +981,11 @@ pub fn set_delta_slope<M: Mmio>(mmio: &mut M, synth_center_mhz: u16) -> Result<(
 
 /// `ath9k_hw_get_delta_slope_vals` (`hw.c:1297-1314`).
 ///
-/// The upstream loop works on `u32 coef_scaled`; the exponent arithmetic is
-/// only in range when the top set bit sits between 14 and 24 — true for
-/// every valid synthesizer center (the coefficient is ≈ 2^19..2^20). A
-/// pathological input fails closed instead of shifting by a negative
-/// amount.
+/// The upstream loop works on `u32 coef_scaled` with wrapping arithmetic;
+/// the exponent shifts are only in range when the top set bit sits between
+/// 14 and 22 — true for every valid synthesizer center (the coefficient is
+/// ≈ 2^19..2^20). A pathological input fails closed instead of shifting by
+/// a negative amount, which would be UB upstream.
 fn delta_slope_vals(coef_scaled: u32) -> (u32, u32) {
     let mut coef_exp = 0u32;
     for exp in (1..=31).rev() {
@@ -994,12 +994,17 @@ fn delta_slope_vals(coef_scaled: u32) -> (u32, u32) {
             break;
         }
     }
-    if coef_exp > COEF_SCALE_S {
-        // Would make `COEF_SCALE_S - coef_exp - 1` negative: upstream is
-        // undefined here; we refuse the value.
+    // Upstream (`hw.c:1297-1314`) computes in wrapping `u32`:
+    // `coef_exp = 14 - (coef_exp - COEF_SCALE_S)`, i.e. `38 - coef_exp`.
+    // Done in signed math here; the shifts below are only defined when
+    // `14 <= coef_exp <= 22` (synthesizer centers in 2.4/5 GHz give
+    // `coef_exp` 19..=20, since `coef_scaled = 0x64000000 / synth_center`
+    // is ≈ 2^19..2^20). Anything outside fails closed with (0, 0) instead
+    // of shifting by a negative amount, which would be UB upstream.
+    if !(14..=COEF_SCALE_S - 2).contains(&coef_exp) {
         return (0, 0);
     }
-    let scaled_exp = 14 - (coef_exp - COEF_SCALE_S) as i32;
+    let scaled_exp = 14i32 + (COEF_SCALE_S as i32 - coef_exp as i32);
     let coef_man = coef_scaled + (1 << (COEF_SCALE_S - coef_exp - 1));
     let mantissa = coef_man >> (COEF_SCALE_S - scaled_exp as u32);
     (mantissa, (scaled_exp - 16) as u32)
@@ -2217,31 +2222,31 @@ mod tests {
         // Verify the OFDM level table matches ani.c exactly.
         assert_eq!(OFDM_LEVEL_TABLE[0].spur_immunity_level, 0);
         assert_eq!(OFDM_LEVEL_TABLE[0].fir_step_level, 0);
-        assert_eq!(OFDM_LEVEL_TABLE[0].ofdm_weak_signal_on, true);
+        assert!(OFDM_LEVEL_TABLE[0].ofdm_weak_signal_on);
 
         assert_eq!(OFDM_LEVEL_TABLE[3].spur_immunity_level, 3); // default
         assert_eq!(OFDM_LEVEL_TABLE[3].fir_step_level, 2);
-        assert_eq!(OFDM_LEVEL_TABLE[3].ofdm_weak_signal_on, true);
+        assert!(OFDM_LEVEL_TABLE[3].ofdm_weak_signal_on);
 
         assert_eq!(OFDM_LEVEL_TABLE[9].spur_immunity_level, 7);
         assert_eq!(OFDM_LEVEL_TABLE[9].fir_step_level, 8);
-        assert_eq!(OFDM_LEVEL_TABLE[9].ofdm_weak_signal_on, false);
+        assert!(!OFDM_LEVEL_TABLE[9].ofdm_weak_signal_on);
     }
 
     #[test]
     fn cck_level_table_matches_linux() {
         // Verify the CCK level table matches ani.c exactly.
         assert_eq!(CCK_LEVEL_TABLE[0].fir_step_level, 0);
-        assert_eq!(CCK_LEVEL_TABLE[0].mrc_cck_on, true);
+        assert!(CCK_LEVEL_TABLE[0].mrc_cck_on);
 
         assert_eq!(CCK_LEVEL_TABLE[2].fir_step_level, 2); // default
-        assert_eq!(CCK_LEVEL_TABLE[2].mrc_cck_on, true);
+        assert!(CCK_LEVEL_TABLE[2].mrc_cck_on);
 
         assert_eq!(CCK_LEVEL_TABLE[4].fir_step_level, 4);
-        assert_eq!(CCK_LEVEL_TABLE[4].mrc_cck_on, false);
+        assert!(!CCK_LEVEL_TABLE[4].mrc_cck_on);
 
         assert_eq!(CCK_LEVEL_TABLE[8].fir_step_level, 8);
-        assert_eq!(CCK_LEVEL_TABLE[8].mrc_cck_on, false);
+        assert!(!CCK_LEVEL_TABLE[8].mrc_cck_on);
     }
 
     #[test]

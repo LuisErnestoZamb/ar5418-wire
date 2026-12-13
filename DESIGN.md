@@ -143,15 +143,38 @@ and `db` byte 48 of each header.
 `DeviceInfo`, so the hardware revision, the EEPROM minor revision, the chain
 masks and the modal calibration bytes cannot be mixed up by the caller.
 
+### The dynamic PHY (`ani.rs`) — ported
+
+The pieces that used to be "not ported" are now in `ani.rs`, each citing its
+pinned source:
+
+- **ANI** (`ani.c`): `ani_init`, `ani_reset`, `ani_control`, `ani_monitor`
+  with the OFDM/CCK level tables; upstream calls `ath9k_hw_ani_init` from the
+  op-start path (`hw.c:540`) and `ath9k_hw_ani_cache_ini_regs` between
+  `rf_set_freq` and `init_bb` (`hw.c:1998`), so the kernel calls these at RX
+  start, not inside `Phy::bring_up`.
+- **Noise-floor calibration** (`calib.c`): `start_nfcal`, `loadnf`, `getnf`
+  (`ath9k_hw_start_nfcal`/`ath9k_hw_loadnf`, `calib.c:229-368`), called after
+  reset/channel switch (`hw.c:1839-1840,2064-2065`).
+- **Spur mitigation**: `spur_mitigate` (`ar5008_hw_cmn_spur_mitigate`,
+  `ar5008_phy.c:275-431`, and `ar5008_hw_spur_mitigate`, `ar5008_phy.c:433-491`).
+- **Delta slope**: `set_delta_slope` (`ar5008_hw_set_delta_slope`,
+  `ar5008_phy.c:853-886`; `ath9k_hw_get_delta_slope_vals`, `hw.c:1297-1314`).
+- **Board values**: `read_board_values`/`parse_board_values` (modal header,
+  `eeprom.h:338-379`) and `set_board_values` (`ath9k_hw_def_set_board_values`,
+  `eeprom_def.c:466-616`, AR5416 branches only).
+- **MIB counters**: `enable_mib_counters`/`disable_mib_counters`
+  (`ath9k_hw_startpcureceive` clears them, `mac.c:675-682`).
+
+`Phy::bring_up` runs the full `ath9k_hw_reset` order (`hw.c:1963,1967,
+1984-1986,1990,2034,2048`): `process_ini → set_rf_mode → set_delta_slope →
+spur_mitigate → set_board_values → set_channel → init_bb → init_cal →
+restore_chainmask`, with the board-value steps skipped when no
+`BoardValues` are supplied.
+
 ### What the PHY slice deliberately does not port
 
-- **ANI / noise-floor tracking** (`ani.c`): without it the CCA threshold is
-  not adapted to the environment.
-- **Spur mitigation** (`ar5008_hw_cmn_spur_mitigate`, `ar5008_phy.c:275-431`).
-- **Delta slope** (`ar5008_hw_set_delta_slope`, `ar5008_phy.c:853-886`).
-- **Board values** from the EEPROM (`eep_ops->set_board_values`).
 - **TX power / OLC / IQ calibration**: TX-only, belongs to F3.
-- **Noise-floor calibration** (`ath9k_hw_loadnf`/`ath9k_hw_start_nfcal`).
 
 ## Deviations from Linux (deliberate, fail-closed)
 
@@ -183,23 +206,28 @@ masks and the modal calibration bytes cannot be mixed up by the caller.
 
 ## Risks / open items for F3+
 
-- **The dynamic PHY is still missing.** The slice above programs the static
-  baseband and the analog banks, but ANI, spur mitigation, delta slope and
-  the board values are not ported. A real beacon counter is still required
-  before F2 can be called done; until then F2 proves the ring/parse/cache
-  logic and the PHY *sequencing*, not radio reception.
-- **Antenna/RSSI mapping**: F2 reports the combined RSSI byte; per-antenna
-  RSSI and the 5 GHz chain offset are not applied.
-- **No IRQ path**: polling only. `AR_RxIntrReq` is left clear; adding
-  interrupts later means writing it in `ds_ctl1` and handling the ISR.
+- **Real-hardware reception is still unproven.** The static PHY slice, the
+  dynamic PHY (`ani.rs`) and the ring/parse/cache logic are all ported and
+  host-tested, but QEMU does not emulate the AR5418, so a real beacon
+  counter has never been observed. F2 acceptance (beacons > 0 on the
+  MacBook2,1) remains open and is tracked in its own issue.
+- **Antenna/RSSI mapping**: F2 reports the combined RSSI byte with the
+  `-95` default noise floor (`hw.h:72`); per-antenna RSSI
+  (`AR_RxRSSIAnt0*`, `mac.h:522-527,549-556`) and the measured noise floor
+  (`ani::loadnf`, `calib.c:78-89`) are tracked in their own issue.
+- **IRQ path**: `intr.rs` provides the mask/classify/enable/ack logic and
+  `RxConfig::interrupt` sets `AR_RxIntrReq` in `ds_ctl1` (`mac.h:519`), but
+  the ISR itself lives in the kernel (`#![forbid(unsafe_code)]` here);
+  until then F2 polls `RxRing::next()`.
 - **Buffer size**: 1926 bytes (`IEEE80211_MAX_MPDU_LEN / 2`); the AR5416 has
   `ATH9K_HW_CAP_4KB_SPLITTRANS` (`hw.c:2600-2603`), so neither the buffers
   nor the descriptors need 4 KiB alignment.
-- **Regulatory filtering** is applied in [`crate::regdom`] (F3): `regDmn[0]` is
-  decoded per `ath/regd.h` `ctl_group` (CTL_FCC=0x10, CTL_ETSI=0x30, CTL_MKK=0x40,
-  CTRY_DEFAULT=0x0000), and `allows_channel` enforces NO_IR/DFS deny per
-  `ath/regd.c`. Unknown domains fail closed (deny all). Channels 12-13 are
-  NO_IR in FCC; 14 is not allowed. Full DFS handling remains for F4+.
+- **Regulatory filtering** is applied in [`crate::regdom`] (F3): `regDmn[0]`
+  is decoded per `ath/regd.h` `ctl_group` (CTL_FCC=0x10, CTL_ETSI=0x30,
+  CTL_MKK=0x40, CTRY_DEFAULT=0x0000) with the world-SKU and country-ERD
+  masks (`regd.h:40-45`), and channel gating enforces NO_IR (2.4 GHz 12-13,
+  `regd.c:385-401`) and DFS (5260-5700 MHz, `regd.c:257-264,403-432`).
+  Unknown domains fail closed (deny all).
 - **Fragmentation/AMPDU**: fragments are dropped, aggregation is a non-goal.
 - **Wedged-MAC detection**: `RxRing::stop` samples `AR_DMADBG_7 & 0x7f0`
   on every poll quantum (`mac.c:713-721`) and returns `Error::MacStuck`
@@ -207,17 +235,10 @@ masks and the modal calibration bytes cannot be mixed up by the caller.
   `AR_DIAG_RX_DIS|RX_ABORT` asserted, and the kernel decides whether to
   reset the chip. The `MacStuck` error variant is produced in `rx.rs`
   (slice #13); it is defined in `error.rs` for cross-crate visibility.
-- **MIB counters and ANI reset** are not programmed
-  (`ath9k_hw_startpcureceive`, `mac.c:675-682`); they belong to the ANI
-  subsystem, which is not ported.
-- **Noise-floor calibration** (`ath9k_hw_loadnf`/`ath9k_hw_start_nfcal`) is
-  not ported, so `ah->noise` stays at the `-95` default and the RSSI values
-  are the uncalibrated ones.
 
 ## Verification status
 
-Host: 96 unit tests (`cargo test`), `fmt --check`, `clippy -D warnings`,
+Host: `cargo test` (155 tests), `fmt --check`, `clippy -D warnings`,
 `cargo check --target x86_64-unknown-none`. Hardware: **pending** — QEMU does
 not emulate AR5418; F1 acceptance is the log line on the MacBook2,1 and F2
-acceptance is a non-zero beacon/scan counter, which additionally requires the
-PHY port to run on real hardware and the dynamic PHY items above.
+acceptance is a non-zero beacon/scan counter on real hardware.

@@ -372,27 +372,51 @@ impl Phy {
     /// Bring the PHY up on `freq_mhz`.
     ///
     /// The order is the one Linux uses in `ath9k_hw_reset`
-    /// (`hw.c:1963,1967,1990,2034,2040,2048`):
+    /// (`hw.c:1963,1967,1984-1986,1990,2034,2040,2048`):
     ///
-    /// 1. `process_ini` — static baseband values,
-    /// 2. `set_rf_mode` — RF band of the analog front end,
-    /// 3. `set_channel` — tune the synthesizer,
-    /// 4. `init_bb` — enable the baseband and wait the synthesizer delay,
-    /// 5. `init_cal` — AGC offset calibration (bounded),
-    /// 6. `restore_chainmask` — undo any calibration side effect.
+    /// 1. `process_ini` — static baseband values (`hw.c:1963`),
+    /// 2. `set_rf_mode` — RF band of the analog front end (`hw.c:1967`),
+    /// 3. `set_delta_slope` — fractional-N coefficients (`hw.c:1984`,
+    ///    [`crate::ani::set_delta_slope`]),
+    /// 4. `spur_mitigate` + `set_board_values` — EEPROM board data
+    ///    (`hw.c:1985-1986`, [`crate::ani::spur_mitigate`] /
+    ///    [`crate::ani::set_board_values`]); skipped when `board` is `None`,
+    /// 5. `set_channel` — tune the synthesizer (`hw.c:1990`),
+    /// 6. `init_bb` — enable the baseband and wait the synthesizer delay,
+    /// 7. `init_cal` — AGC offset calibration (bounded),
+    /// 8. `restore_chainmask` — undo any calibration side effect
+    ///    (`hw.c:2048`).
     ///
-    /// Steps that Linux performs in between but that this crate does not
-    /// implement yet (delta slope, spur mitigation, board values) are listed
-    /// in the module documentation.
+    /// ANI itself is *not* started here: upstream calls
+    /// `ath9k_hw_ani_init` from the op-start path (`hw.c:540`) and
+    /// `ath9k_hw_ani_cache_ini_regs` between `rf_set_freq` and `init_bb`
+    /// (`hw.c:1998`); both are exported from [`crate::ani`] for the kernel
+    /// to call at RX start, together with the noise-floor calibration
+    /// (`ath9k_hw_loadnf`/`ath9k_hw_start_nfcal`, `hw.c:2064-2065`).
     pub fn bring_up<M: Mmio, D: Delay>(
         &mut self,
         mmio: &mut M,
         delay: &mut D,
         freq_mhz: u16,
         timeout_us: u32,
+        board: Option<&crate::ani::BoardValues>,
     ) -> Result<(), Error> {
         self.process_ini(mmio)?;
         self.set_rf_mode(mmio);
+        crate::ani::set_delta_slope(mmio, freq_mhz)?;
+        if let Some(board) = board {
+            let five_ghz = self.config.mode.is_5ghz();
+            crate::ani::spur_mitigate(mmio, board, freq_mhz);
+            crate::ani::set_board_values(
+                mmio,
+                board,
+                five_ghz,
+                false,
+                self.config.rx_chainmask,
+                self.config.tx_chainmask,
+                self.config.eep_minor_rev,
+            );
+        }
         self.set_channel(mmio, freq_mhz)?;
         self.init_bb(mmio, delay)?;
         self.init_cal(mmio, delay, timeout_us)?;
@@ -664,7 +688,8 @@ mod tests {
         assert_eq!(config.modal, info.eeprom.modal);
 
         let mut phy = Phy::new(config);
-        phy.bring_up(&mut mmio, &mut delay, 2437, 1_000).unwrap();
+        phy.bring_up(&mut mmio, &mut delay, 2437, 1_000, None)
+            .unwrap();
     }
 
     #[test]
@@ -997,17 +1022,73 @@ mod tests {
         let mut phy = new_phy(PhyMode::G2Ht20);
         let mut mmio = MockMmio::default();
         let mut delay = MockDelay::default();
-        phy.bring_up(&mut mmio, &mut delay, 2437, 1_000).unwrap();
+        phy.bring_up(&mut mmio, &mut delay, 2437, 1_000, None)
+            .unwrap();
 
         let writes = mmio.writes();
         // Some of these registers are also part of the initval tables, so the
         // last write is the one that carries the bring-up step.
         let last_of = |reg: u32| writes.iter().rposition(|(r, _)| *r == reg).unwrap();
-        // process_ini -> set_rf_mode -> set_channel -> init_bb -> init_cal.
+        // process_ini -> set_rf_mode -> delta_slope -> set_channel ->
+        // init_bb -> init_cal.
         assert!(last_of(AR_PHY_BASE) < last_of(AR_PHY_MODE));
-        assert!(last_of(AR_PHY_MODE) < last_of(crate::regs::phy_reg(0x37)));
+        assert!(last_of(AR_PHY_MODE) < last_of(crate::ani::AR_PHY_TIMING3));
+        assert!(last_of(crate::ani::AR_PHY_TIMING3) < last_of(crate::regs::phy_reg(0x37)));
         assert!(last_of(crate::regs::phy_reg(0x37)) < last_of(AR_PHY_ACTIVE));
         assert!(last_of(AR_PHY_ACTIVE) < last_of(AR9002_PHY_AGC_CONTROL));
+    }
+
+    #[test]
+    fn bring_up_with_board_values_runs_the_full_reset_order() {
+        // With EEPROM board values the dynamic steps Linux runs between
+        // `set_rfmode` and `rf_set_freq` (`hw.c:1984-1990`) must appear in
+        // order: delta slope, spur mitigation, board values, then the
+        // synthesizer tune.
+        let mut phy = new_phy(PhyMode::G2Ht20);
+        let mut mmio = MockMmio::default();
+        let mut delay = MockDelay::default();
+        let board = crate::ani::BoardValues {
+            ant_ctrl_chain: [0x1111_1111, 0x2222_2222, 0x3333_3333],
+            ant_ctrl_common: 0x4444_4444,
+            switch_settling: 0x52,
+            tx_rx_atten_ch: [23, 23, 23],
+            rx_tx_margin_ch: [1, 1, 1],
+            adc_desired_size: 0,
+            pga_desired_size: 0,
+            tx_end_to_xpa_off: 0,
+            tx_end_to_rx_on: 0,
+            tx_frame_to_xpa_on: 0,
+            thresh_62: 0x40,
+            iq_cal_i_ch: [0, 0, 0],
+            iq_cal_q_ch: [0, 0, 0],
+            tx_frame_to_data_start: 0,
+            tx_frame_to_pa_on: 0,
+            bsw_atten: [0, 0, 0],
+            bsw_margin: [0, 0, 0],
+            sw_settle_ht40: 0,
+            // One spur at 2437.0 MHz (units of 100 kHz, `eeprom.h:332-336`),
+            // then the `AR_NO_SPUR` terminator (`ani.rs:112`).
+            spur_chans: [24370, crate::ani::AR_NO_SPUR, 0, 0, 0],
+        };
+        phy.bring_up(&mut mmio, &mut delay, 2437, 1_000, Some(&board))
+            .unwrap();
+
+        let writes = mmio.writes();
+        let last_of = |reg: u32| writes.iter().rposition(|(r, _)| *r == reg).unwrap();
+        assert!(last_of(AR_PHY_BASE) < last_of(AR_PHY_MODE));
+        // delta slope programs AR_PHY_TIMING3 (`ar5008_phy.c:866-871`).
+        assert!(last_of(AR_PHY_MODE) < last_of(crate::ani::AR_PHY_TIMING3));
+        // spur mitigation programs the spur register (`ar5008_phy.c:433-491`).
+        assert!(last_of(crate::ani::AR_PHY_TIMING3) < last_of(crate::ani::AR_PHY_SPUR_REG));
+        // board values program the analog switch common register
+        // (`eeprom_def.c:478-479`).
+        assert!(last_of(crate::ani::AR_PHY_SPUR_REG) < last_of(crate::ani::AR_PHY_SWITCH_COM));
+        // ... then the synthesizer tune (`ar5008_hw_set_channel`).
+        assert!(last_of(crate::ani::AR_PHY_SWITCH_COM) < last_of(crate::regs::phy_reg(0x37)));
+        assert!(last_of(crate::regs::phy_reg(0x37)) < last_of(AR_PHY_ACTIVE));
+        assert!(last_of(AR_PHY_ACTIVE) < last_of(AR9002_PHY_AGC_CONTROL));
+        // Board values really landed.
+        assert!(writes.contains(&(crate::ani::AR_PHY_SWITCH_COM, 0x4444)));
     }
 
     #[test]

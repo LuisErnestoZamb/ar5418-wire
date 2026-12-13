@@ -39,10 +39,14 @@
 //! | `ath9k/ar9002_calib.c` | `3629a1647d4577c81be321558ac1c29b2f5a8a72d2cd96388e0b63aa33a2d54b` | AGC offset calibration |
 //! | `ath9k/ar9002_phy.h` | `d2cceaa4340087d8bd961f9704d4361d9e22e737d038076294f1b172deb8f5fd` | PHY register addresses |
 //! | `ath9k/calib.h` | `f4316b58727cb50f7ce6d7c2ad827700a899cb329857c0d44b0e9f5e69d2121d` | `INI_RA` initval table access |
-//! | `ath9k/xmit.c` | `c5a4e1f8b7d3e9a2f1c6d4e8b0a3f7c9d2e5f8a1b4c7d0e3f6a9b2c5d8e1f4a7b` | TX descriptor processing, holding descriptor, NO_ACK mapping |
+//! | `ath9k/xmit.c` | `6d93ba4be1aab7e7f45a07e88057c7ecc52314e8a53455b877e8f979823adbc9` | TX descriptor processing, holding descriptor, NO_ACK mapping |
+//! | `ath9k/ani.c` | `db4ff8464619881a728f093daa347afa7edc8ee1c9bfeb2086f0ca95f34e5663` | ANI level tables, ANI control/monitor, ANI reset |
+//! | `ath9k/common.c` | `10e4c464733608e1982847eef6eb5e749222b84dd434488da59d8b1ca2edf96e` | `rxs->signal = ah->noise + rs_rssi` |
+//! | `ath9k/calib.c` | `f4ae3ffbada0ea19a19cd88dec90ab592fb793fcd16bbabfbf1dbc6aba9674e6` | NF calibration, `ath9k_hw_getchan_noise` |
 //! | `ath/reg.h` | `e719ccdd6f97dd727f158573a8a1ee20ca232acdf4564448514a2494a2a38464` | `AR_STA_ID1` (shared MAC register) |
-//! | `ath/regd.h` | `f1e2d3c4b5a69788f0e1d2c3b4a59687f0e1d2c3b4a59687f0e1d2c3b4a59687` | regulatory domain enum (CTL_FCC/CTL_MKK/CTL_ETSI) |
-//! | `ath/regd.c` | `a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90` | regulatory domain initialization, channel flags (NO_IR, DFS) |
+//! | `ath/regd.h` | `17ddca22d3e35d396cc6dc9005f364157dc34937d609156c80c48d37c7afc73f` | regulatory domain enum (CTL_FCC/CTL_MKK/CTL_ETSI), SKU masks |
+//! | `ath/regd.c` | `928582bfaa3d72574eb40a69e6bc8f268ff7d37f87de805ec21c2c24beedc5c4` | regulatory domain initialization, NO_IR/DFS channel flags |
+//! | `ath/regd_common.h` | `95eca0ec1ab9e7ea248b4b9cc4ad3081cc9f61eb036e7faa9959acb49b356941` | `EnumRd` values (FCC1_FCCA=0x10, ETSI4_WORLD=0x30, MKK1_MKKA=0x40, …) |
 //!
 //! Pinned URLs:
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/reg.h`
@@ -60,9 +64,13 @@
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/ar9002_phy.h`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/calib.h`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/xmit.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/ani.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/common.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/calib.c`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/reg.h`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/regd.h`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/regd.c`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/regd_common.h`
 //!
 //! # Hardware facts assumed by the probe
 //!
@@ -100,11 +108,14 @@
 //! banks, channel tuning, AGC offset calibration) is ported in [`phy`] and
 //! [`phy_initvals`].
 //!
-//! F2 is **not** validated on hardware yet: the dynamic PHY (ANI / noise
-//! floor, spur mitigation, delta slope, board values) is still missing, so a
-//! real beacon counter has never been observed. On real hardware,
-//! [`RxRing::start`] plus [`Phy::bring_up`] are necessary but not sufficient;
-//! see `DESIGN.md`.
+//! F2 is **not** validated on hardware yet: a real beacon counter has never
+//! been observed (QEMU does not emulate the AR5418). The dynamic PHY is now
+//! ported in [`ani`] (ANI control/monitor, noise-floor calibration,
+//! spur mitigation, delta slope, board values, MIB counters) and
+//! [`Phy::bring_up`] runs it in the `ath9k_hw_reset` order
+//! (`hw.c:1963,1967,1984-1986,1990,2034,2048`). On real hardware,
+//! [`RxRing::start`] plus [`Phy::bring_up`] are necessary but not sufficient
+//! until a beacon is actually seen; see `DESIGN.md`.
 //!
 //! [`PhyConfig::from_device_info`] wires a probed card into the PHY bring-up
 //! without mixing up the hardware revision and the EEPROM version — the
