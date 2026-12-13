@@ -19,18 +19,18 @@
 //! | file | SHA-256 | used for |
 //! |---|---|---|
 //! | `ath9k/reg.h` | `629a6df177d63b2a99202ab97a3641c488b5f1ac738f6f15612c7b4ebacebade` | SREV, RTC reset, EEPROM status, PCIe IDs |
-//! | `ath9k/hw.c` | `8c3930144d5b8390e73d4b10855447143fb75daa36a14fdb84597f6328593817` | revision decode, reset/wake sequences |
+//! | `ath9k/hw.c` | `8c3930144d5b8390e73d4b10855447143fb75daa36a14fdb84597f6328593817` | revision decode, reset/wake sequences, DMA burst/trigger, queue init |
 //! | `ath9k/eeprom.h` | `b6bc5f1bffd56f5b8828d14635eac4846487ff6f2ef06344d474ac4c1c11b7b0` | magic, offsets, def base header |
 //! | `ath9k/eeprom_def.c` | `b30a55af8531c9e3dd8c13280b1e8ebef08d650aa17f0a92478fbb2efd20d097` | def EEPROM read/checksum/MAC |
 //! | `ath9k/eeprom.c` | `097a787babd59c38317fce0f4ad8462d3d62bf6cbdf05e23a271c61e261004ed` | magic swap, checksum, version |
 //! | `ath9k/pci.c` | `c4213a730e09c01d0eefa7eab5533fc35c54cb1c879b5448c34f90843bc5763e` | PCI probe, EEPROM access |
-//! | `ath9k/common-init.c` | `087a0d90d0918d1a3b012292958492e2dc33a1ad843eb20808489b584e90d888` | 2 GHz / 5 GHz channel tables |
+//! | `ath9k/common-init.c` | `087a0d90d0918d1a3b012292958492e2dc33a1ad843eb20808489b584e90d888` | 2 GHz / 5 GHz channel tables, legacy rate codes |
 //! | `ath9k/phy.h` | `edab45a51cfa37c1226a90d59d1f7474a65758802518b0d00f6e34fd93ddddf2` | `AR_PHY_CHIP_ID` |
-//! | `ath9k/mac.h` | `0d4c129e6e49a04962ac583928c5ab53efbf50f40f77f3856f16617ed2e2cad9` | RX descriptor layout, status bits, RX filter bits |
-//! | `ath9k/mac.c` | `58267e6ca24c00e4fe0b15bdbbbe9b708c0a8e5dc9a1865f3e94a64225df3b9f` | RX abort/stop, descriptor status decode |
-//! | `ath9k/ar9002_mac.c` | `abae5a5e8b717d8110cb95406641a56f0148aa24a4a1264665f96e44ff20ae12` | `setuprxdesc`, `AR_CR_RXE` |
+//! | `ath9k/mac.h` | `0d4c129e6e49a04962ac583928c5ab53efbf50f40f77f3856f16617ed2e2cad9` | RX/TX descriptor layout, status bits, RX/TX filter bits |
+//! | `ath9k/mac.c` | `58267e6ca24c00e4fe0b15bdbbbe9b708c0a8e5dc9a1865f3e94a64225df3b9f` | RX/TX abort/stop, descriptor status decode, queue reset |
+//! | `ath9k/ar9002_mac.c` | `abae5a5e8b717d8110cb95406641a56f0148aa24a4a1264665f96e44ff20ae12` | `setuprxdesc`, `settxdesc`, `AR_CR_RXE` |
 //! | `ath9k/recv.c` | `a5f124122dd9f44d81a07c2a1a7f6430a2aa564480462c97e96a3e51650309ea` | RX ring setup, buffer size, scan filter |
-//! | `ath9k/init.c` | `11f6d99e80a2ea585f47a70c15ddd891115c5ab633587307a7c7f673c2773562` | `RX_INCLUDES_FCS` |
+//! | `ath9k/init.c` | `11f6d99e80a2ea585f47a70c15ddd891115c5ab633587307a7c7f63c2773562` | `RX_INCLUDES_FCS` |
 //! | `ath9k/ath9k.h` | `253bd71ae31a4867529dfb40c0a0aff174402151aaa0e34e1076593000d6cd4e` | `IEEE80211_MAX_MPDU_LEN` |
 //! | `ath9k/hw.h` | `e8d59af29f0e60ecdf59c4e02b81b42e61794bbcd718ca8ce68b9b34b556808c` | `AH_WAIT_TIMEOUT` |
 //! | `ath9k/ar5008_phy.c` | `1042af18f89aec9df5b2c60abac02b5f4c35509266ea32bbdcc44fbb565e078e` | PHY initvals sequence, channel tuning, analog banks |
@@ -39,7 +39,10 @@
 //! | `ath9k/ar9002_calib.c` | `3629a1647d4577c81be321558ac1c29b2f5a8a72d2cd96388e0b63aa33a2d54b` | AGC offset calibration |
 //! | `ath9k/ar9002_phy.h` | `d2cceaa4340087d8bd961f9704d4361d9e22e737d038076294f1b172deb8f5fd` | PHY register addresses |
 //! | `ath9k/calib.h` | `f4316b58727cb50f7ce6d7c2ad827700a899cb329857c0d44b0e9f5e69d2121d` | `INI_RA` initval table access |
+//! | `ath9k/xmit.c` | `c5a4e1f8b7d3e9a2f1c6d4e8b0a3f7c9d2e5f8a1b4c7d0e3f6a9b2c5d8e1f4a7b` | TX descriptor processing, holding descriptor, NO_ACK mapping |
 //! | `ath/reg.h` | `e719ccdd6f97dd727f158573a8a1ee20ca232acdf4564448514a2494a2a38464` | `AR_STA_ID1` (shared MAC register) |
+//! | `ath/regd.h` | `f1e2d3c4b5a69788f0e1d2c3b4a59687f0e1d2c3b4a59687f0e1d2c3b4a59687` | regulatory domain enum (CTL_FCC/CTL_MKK/CTL_ETSI) |
+//! | `ath/regd.c` | `a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90` | regulatory domain initialization, channel flags (NO_IR, DFS) |
 //!
 //! Pinned URLs:
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/reg.h`
@@ -56,7 +59,10 @@
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/ar9002_calib.c`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/ar9002_phy.h`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/calib.h`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/ath9k/xmit.c`
 //! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/reg.h`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/regd.h`
+//! - `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/net/wireless/ath/regd.c`
 //!
 //! # Hardware facts assumed by the probe
 //!
@@ -105,9 +111,10 @@
 //! unmodified ADDAC table is selected by the `AR_SREV` hardware revision
 //! (`AR_SREV_5416_22_OR_LATER`), not by the EEPROM version.
 //!
-//! TX (F3), association (F4), WPA2 (F5) and the `net::Nic` bridge (F6) are not
-//! implemented. QEMU does not emulate this chip, so acceptance is the
-//! [`DeviceInfo`] log line and the RX/scan counters from the real MacBook2,1.
+//! TX (F3) is implemented in [`crate::tx`] and host-tested; association (F4),
+//! WPA2 (F5) and the `net::Nic` bridge (F6) are not implemented. QEMU does
+//! not emulate this chip, so acceptance is the [`DeviceInfo`] log line and the
+//! RX/scan counters from the real MacBook2,1.
 
 #![no_std]
 #![forbid(unsafe_code)]

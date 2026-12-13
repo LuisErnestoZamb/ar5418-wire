@@ -6,7 +6,8 @@
 //!
 //! # Reference
 //!
-//! - `ath9k_reg.h` / `regd.c` — `ath9k_regd_get_channel`, `ath9k_regd_init`
+//! - `ath/regd.h` (v6.6) — `enum ctl_group { CTL_FCC=0x10, CTL_MKK=0x40, CTL_ETSI=0x30 }`
+//! - `ath/regd.c` (v6.6) — `ath9k_regd_init`, channel flags `NO_IR`, `DFS`
 //! - `ath9k/eeprom.h:289` — `regDmn[2]` field
 //! - IEEE 802.11d — regulatory domain handling
 
@@ -16,21 +17,23 @@ use crate::error::Error;
 
 /// Regulatory domain identifier from EEPROM `regDmn[0]`.
 ///
-/// The low 8 bits contain a country code or regulatory index. Different
-/// vendors use this field differently; we decode the common Atheros patterns.
+/// Values correspond to `ath/regd.h` `ctl_group` enum:
+/// `CTL_FCC=0x10` (US/FCC), `CTL_ETSI=0x30` (ETSI), `CTL_MKK=0x40` (Japan/MKK).
+/// `0x0000` (CTRY_DEFAULT) maps to the world-restrictive default (2.4 GHz 1-11,
+/// 5 GHz 36-64), not to US-permissive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegDomain {
-    /// World (no restriction) - FCC default. Low power bands only.
+    /// World default (CTRY_DEFAULT = 0x0000). Restrictive: 2.4 GHz 1-11,
+    /// 5 GHz 36-64 only. Channels 12-14 and UNII-2e/3 are NO_IR.
     World,
-    /// United States / FCC (0x0010). All 2.4 GHz + 5 GHz channels available.
+    /// United States / FCC (CTL_FCC = 0x10). All 2.4 GHz 1-11, 5 GHz all.
+    /// Channels 12-13 are NO_IR in FCC; 14 is not allowed.
     Us,
-    /// ETSI (0x0030). 5 GHz channels 36-64 only (no UNII-2e at 100-140).
+    /// ETSI (CTL_ETSI = 0x30). 2.4 GHz 1-13, 5 GHz 36-64 only (no UNII-2e).
     Etsi,
-    /// ETSI with Japan extension (0x0060).
-    EtsiJapan,
-    /// Canada (0x0020). Similar to US but may have channel restrictions.
-    Canada,
-    /// Unknown or unrecognized domain. Handled fail-closed.
+    /// Japan / MKK (CTL_MKK = 0x40). 2.4 GHz 1-14 (ch 14 B-only), 5 GHz 36-64.
+    Japan,
+    /// Unknown or unrecognized domain. Handled fail-closed (deny all).
     Unknown,
 }
 
@@ -39,87 +42,77 @@ impl RegDomain {
     ///
     /// The EEPROM stores `regDmn[0]` in the low word; the high word `regDmn[1]`
     /// may contain additional flags but is not used for domain identification
-    /// in the basic interpretation.
+    /// in the basic interpretation. Mapping follows `ath/regd.h` `ctl_group`.
     pub const fn from_regdmn0(regdmn0: u16) -> Self {
-        // The domain identifier is typically in the low byte or as a direct value.
-        // Common Atheros patterns: 0x0010 = US/FCC, 0x0030 = ETSI, 0x0060 = ETSI-J.
         match regdmn0 {
-            0x0000 | 0x0010 => RegDomain::Us,
-            0x0020 => RegDomain::Canada,
-            0x0030 => RegDomain::Etsi,
-            0x0060 => RegDomain::EtsiJapan,
-            0x0040 => RegDomain::World, // World regulatory domain
-            _ => RegDomain::Unknown,
+            0x0000 => RegDomain::World, // CTRY_DEFAULT → world-restrictive
+            0x0010 => RegDomain::Us,    // CTL_FCC
+            0x0030 => RegDomain::Etsi,  // CTL_ETSI
+            0x0040 => RegDomain::Japan, // CTL_MKK
+            _ => RegDomain::Unknown,    // Fail closed on unknown
         }
     }
 
-    /// Returns true if this domain allows the given channel.
+    /// Returns true if this domain allows the given channel for TX.
     ///
-    /// The AR5416 has specific regulatory constraints per region, primarily
-    /// on 5 GHz channels due to dfs/weather radar protection requirements.
+    /// Models `ath/regd.c` channel flags: `NO_IR` (no-initiate-radiation,
+    /// i.e. passive scan only) and `DFS` (radar detection required) both
+    /// deny TX. Unknown domains deny all (fail-closed).
     pub fn allows_channel(&self, channel: &Channel) -> bool {
         match self {
-            RegDomain::Unknown => false, // Fail closed on unknown domains
-            RegDomain::Us => {
-                // FCC: all 2.4 GHz channels 1-14, 5 GHz UNII with no DFS restrictions
-                // (for initial bring-up; full DFS handling is F4+)
-                true
-            }
+            RegDomain::Unknown => false,
             RegDomain::World => {
-                // World: only low-power channels
-                // 2.4 GHz channels 1-11 only (no 12-14 which may need DFS)
-                // 5 GHz: typically 36-64 only (lower UNII without weather radar)
+                // World: 2.4 GHz 1-11 only (12-14 NO_IR), 5 GHz 36-64 only
                 if channel.band == Band::Ghz2 {
                     channel.ieee >= 1 && channel.ieee <= 11
                 } else {
-                    // 5 GHz channels 36-64 are generally safe
                     channel.ieee >= 36 && channel.ieee <= 64
                 }
             }
+            RegDomain::Us => {
+                // FCC: 2.4 GHz 1-11 (12-13 NO_IR, 14 not allowed), 5 GHz all
+                if channel.band == Band::Ghz2 {
+                    channel.ieee >= 1 && channel.ieee <= 11
+                } else {
+                    true
+                }
+            }
             RegDomain::Etsi => {
-                // ETSI: 2.4 GHz 1-13 (not 14), 5 GHz 36-64 only
-                // (no UNII-2e at 100-140)
+                // ETSI: 2.4 GHz 1-13, 5 GHz 36-64 (UNII-2e/3 NO_IR/DFS)
                 if channel.band == Band::Ghz2 {
                     channel.ieee >= 1 && channel.ieee <= 13
                 } else {
                     channel.ieee >= 36 && channel.ieee <= 64
                 }
             }
-            RegDomain::EtsiJapan => {
-                // ETSI Japan: similar to ETSI but may allow channel 14
+            RegDomain::Japan => {
+                // MKK: 2.4 GHz 1-14 (ch 14 B-only), 5 GHz 36-64
                 if channel.band == Band::Ghz2 {
                     channel.ieee >= 1 && channel.ieee <= 14
                 } else {
                     channel.ieee >= 36 && channel.ieee <= 64
                 }
             }
-            RegDomain::Canada => {
-                // Canada: similar to US/FCC
-                true
-            }
         }
     }
 
     /// Returns the allowed 2.4 GHz channels for this regulatory domain.
     pub fn channels_2ghz(&self) -> &'static [Channel] {
-        // Filter based on domain rules
-        // Note: this returns a static slice; for dynamic filtering we use
-        // `filter_channel` instead
         match self {
-            RegDomain::World => &CHANNELS_2GHZ[..11],   // channels 1-11
-            RegDomain::Etsi => &CHANNELS_2GHZ[..13],    // channels 1-13
-            RegDomain::EtsiJapan => &CHANNELS_2GHZ[..], // all 1-14
-            _ => &CHANNELS_2GHZ[..],                    // US, Canada: all
+            RegDomain::World => &CHANNELS_2GHZ[..11], // channels 1-11
+            RegDomain::Etsi => &CHANNELS_2GHZ[..13],  // channels 1-13
+            RegDomain::Japan => &CHANNELS_2GHZ[..],   // channels 1-14
+            _ => &CHANNELS_2GHZ[..11],                // US: 1-11 (12-13 NO_IR)
         }
     }
 
     /// Returns the allowed 5 GHz channels for this regulatory domain.
     pub fn channels_5ghz(&self) -> &'static [Channel] {
         match self {
-            // `CHANNELS_5GHZ` is contiguous 36..165, so 36-64 is `..8`.
-            RegDomain::World => &CHANNELS_5GHZ[..8], // channels 36-64
-            RegDomain::Etsi | RegDomain::EtsiJapan => &CHANNELS_5GHZ[..8], // 36-64
-            RegDomain::Us | RegDomain::Canada => &CHANNELS_5GHZ[..], // all
+            // CHANNELS_5GHZ has a gap: 36-64 (indices 0-7), then 100-140 (8-19),
+            // then 149-165 (20-23). 36-64 is `..8`.
+            RegDomain::World | RegDomain::Etsi | RegDomain::Japan => &CHANNELS_5GHZ[..8], // 36-64
+            RegDomain::Us => &CHANNELS_5GHZ[..],                                          // all
             _ => &[],
         }
     }
@@ -131,8 +124,7 @@ impl core::fmt::Display for RegDomain {
             RegDomain::World => f.write_str("World"),
             RegDomain::Us => f.write_str("US/FCC"),
             RegDomain::Etsi => f.write_str("ETSI"),
-            RegDomain::EtsiJapan => f.write_str("ETSI-J"),
-            RegDomain::Canada => f.write_str("Canada"),
+            RegDomain::Japan => f.write_str("Japan/MKK"),
             RegDomain::Unknown => f.write_str("Unknown"),
         }
     }
@@ -186,12 +178,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn us_domain_allows_all_channels() {
+    fn us_domain_allows_all_5ghz_restricts_2ghz() {
         let domain = RegDomain::Us;
-        // 2.4 GHz
+        // 2.4 GHz: 1-11 allowed (12-13 NO_IR, 14 not allowed)
         assert!(domain.allows_channel(&CHANNELS_2GHZ[0])); // ch 1
-        assert!(domain.allows_channel(&CHANNELS_2GHZ[13])); // ch 14
-        // 5 GHz
+        assert!(domain.allows_channel(&CHANNELS_2GHZ[10])); // ch 11
+        assert!(!domain.allows_channel(&CHANNELS_2GHZ[11])); // ch 12 NO_IR
+        assert!(!domain.allows_channel(&CHANNELS_2GHZ[12])); // ch 13 NO_IR
+        assert!(!domain.allows_channel(&CHANNELS_2GHZ[13])); // ch 14 not allowed
+        // 5 GHz: all allowed
         assert!(domain.allows_channel(&CHANNELS_5GHZ[0])); // ch 36
         assert!(domain.allows_channel(&CHANNELS_5GHZ[23])); // ch 165
     }
@@ -235,6 +230,18 @@ mod tests {
     }
 
     #[test]
+    fn japan_domain_allows_ch14_and_restricts_5ghz() {
+        let domain = RegDomain::Japan;
+        // 2.4 GHz 1-14 allowed (ch 14 B-only)
+        assert!(domain.allows_channel(&CHANNELS_2GHZ[0])); // ch 1
+        assert!(domain.allows_channel(&CHANNELS_2GHZ[13])); // ch 14
+        // 5 GHz 36-64 only
+        assert!(domain.allows_channel(&CHANNELS_5GHZ[0])); // ch 36
+        assert!(domain.allows_channel(&CHANNELS_5GHZ[7])); // ch 64
+        assert!(!domain.allows_channel(&CHANNELS_5GHZ[8])); // ch 100
+    }
+
+    #[test]
     fn unknown_domain_fails_closed() {
         let domain = RegDomain::Unknown;
         // All channels denied for unknown domain
@@ -244,12 +251,12 @@ mod tests {
 
     #[test]
     fn from_regdmn0_decodes_correctly() {
-        assert_eq!(RegDomain::from_regdmn0(0x0010), RegDomain::Us);
-        assert_eq!(RegDomain::from_regdmn0(0x0020), RegDomain::Canada);
-        assert_eq!(RegDomain::from_regdmn0(0x0030), RegDomain::Etsi);
-        assert_eq!(RegDomain::from_regdmn0(0x0060), RegDomain::EtsiJapan);
-        assert_eq!(RegDomain::from_regdmn0(0x0000), RegDomain::Us); // 0x0000 = US default
-        assert_eq!(RegDomain::from_regdmn0(0x0040), RegDomain::World);
+        assert_eq!(RegDomain::from_regdmn0(0x0010), RegDomain::Us); // CTL_FCC
+        assert_eq!(RegDomain::from_regdmn0(0x0030), RegDomain::Etsi); // CTL_ETSI
+        assert_eq!(RegDomain::from_regdmn0(0x0040), RegDomain::Japan); // CTL_MKK
+        assert_eq!(RegDomain::from_regdmn0(0x0000), RegDomain::World); // CTRY_DEFAULT
+        assert_eq!(RegDomain::from_regdmn0(0x0020), RegDomain::Unknown); // not a ctl_group
+        assert_eq!(RegDomain::from_regdmn0(0x0060), RegDomain::Unknown); // not a ctl_group
         assert_eq!(RegDomain::from_regdmn0(0xFFFF), RegDomain::Unknown);
     }
 
@@ -285,7 +292,7 @@ mod tests {
             version: 0xE013,
             op_cap_flags: 0x03,
             eep_misc: 0,
-            reg_domain: [0x0040, 0x0000], // World domain
+            reg_domain: [0x0000, 0x0000], // World domain (CTRY_DEFAULT)
             mac: [0x00, 0x19, 0xE3, 0x39, 0xF4, 0xA2],
             rx_mask: 7,
             tx_mask: 7,
@@ -316,6 +323,7 @@ mod tests {
         assert_eq!(std::format!("{}", RegDomain::Us), "US/FCC");
         assert_eq!(std::format!("{}", RegDomain::Etsi), "ETSI");
         assert_eq!(std::format!("{}", RegDomain::World), "World");
+        assert_eq!(std::format!("{}", RegDomain::Japan), "Japan/MKK");
         assert_eq!(std::format!("{}", RegDomain::Unknown), "Unknown");
     }
 }

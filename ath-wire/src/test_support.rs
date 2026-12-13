@@ -98,8 +98,14 @@ pub struct MockMmio {
     pub obs_bus_1: u32,
     pub phy_err: u32,
     /// MAC stuck detector: when non-zero, `AR_DMADBG_7` returns this value.
-    /// Used for testing MAC-wedged detection.
+    /// Used for testing MAC-wedged detection. If `dmdbg_7_seq` is non-empty,
+    /// it takes precedence and returns values from the sequence in order.
     pub dmdbg_7: u32,
+    /// Scripted sequence of `AR_DMADBG_7` values for consecutive reads.
+    /// Used to test the two-consecutive-0x1c0 detection logic.
+    pub dmdbg_7_seq: Vec<u32>,
+    /// Index into `dmdbg_7_seq` for the next read.
+    pub dmdbg_7_seq_idx: usize,
     /// When set, the MAC ignores `AR_CR_RXD` and never clears `AR_CR_RXE`
     /// — the failure mode `ath9k_hw_stopdmarecv` detects via `AR_DMADBG_7`.
     pub mac_wedged: bool,
@@ -135,6 +141,8 @@ impl MockMmio {
             obs_bus_1: 0,
             phy_err: 0,
             dmdbg_7: 0,
+            dmdbg_7_seq: Vec::new(),
+            dmdbg_7_seq_idx: 0,
             mac_wedged: false,
             write_log: Vec::new(),
             read_log: Vec::new(),
@@ -184,7 +192,21 @@ impl Mmio for MockMmio {
             AR_DIAG_SW => self.diag_sw,
             AR_OBS_BUS_1 => self.obs_bus_1,
             AR_PHY_ERR => self.phy_err,
-            AR_DMADBG_7 => self.dmdbg_7,
+            AR_DMADBG_7 => {
+                if !self.dmdbg_7_seq.is_empty() {
+                    let val = self
+                        .dmdbg_7_seq
+                        .get(self.dmdbg_7_seq_idx)
+                        .copied()
+                        .unwrap_or(0);
+                    if self.dmdbg_7_seq_idx < self.dmdbg_7_seq.len() {
+                        self.dmdbg_7_seq_idx += 1;
+                    }
+                    val
+                } else {
+                    self.dmdbg_7
+                }
+            }
             AR_EEPROM_STATUS_DATA => self.status,
             // The EEPROM window is `AR_EEPROM_OFFSET` plus the word index
             // scaled by `AR_EEPROM_S`; the AR5416 def image is at most

@@ -88,7 +88,9 @@ pub const AR_XMIT_POWER0_S: u32 = 16;
 pub const AR_TX_INTR_REQ: u32 = 0x2000_0000;
 /// `AR_TxMore` (`mac.h:372`) — more descriptors belong to this frame.
 pub const AR_TX_MORE: u32 = 0x0000_1000;
-/// `AR_NoAck` (`mac.h:377`) — do not wait for an acknowledgement (broadcast).
+/// `AR_NoAck` (`mac.h:377` / `mac.h:383`) — do not wait for an acknowledgement
+/// (broadcast). This is a **ctl1** field (bit 24 of `ds_ctl1`), not ctl0.
+/// Upstream sets it in `ctl1` (`ar9002_mac.c:263`).
 pub const AR_NO_ACK: u32 = 0x0100_0000;
 /// `AR_XmitDataTries0` (`mac.h:388`) and its shift (`mac.h:389`).
 pub const AR_XMIT_DATA_TRIES0: u32 = 0x000F_0000;
@@ -163,6 +165,14 @@ pub const AR_FTRIG_S: u32 = 4;
 /// `AR_FTRIG_512B` (`reg.h:96`) — default trigger for non-9285/9271 chips
 /// (`hw.c:479-483`).
 pub const AR_FTRIG_512B: u32 = 0x0000_0080;
+
+/// `AR_AHB_MODE` (`reg.h:103`) — AHB mode control.
+/// `ath9k_hw_set_dma` (`hw.c:1202-1203`) sets `AR_AHB_MODE | AR_AHB_PREFETCH_RD_EN`.
+pub const AR_AHB_MODE: u32 = 0x0034;
+/// `AR_AHB_MODE` value: enable AHB mode and prefetch read.
+pub const AR_AHB_MODE_VAL: u32 = 0x0000_0003;
+/// `AR_AHB_PREFETCH_RD_EN` (`reg.h:104`) — AHB prefetch read enable bit.
+pub const AR_AHB_PREFETCH_RD_EN: u32 = 0x0000_0002;
 
 /// `AR_QTXDP(_i)` (`reg.h:390`) — TX descriptor pointer of queue `queue`.
 pub const fn ar_qtxdp(queue: u32) -> u32 {
@@ -262,9 +272,9 @@ pub const INIT_SLG_RETRY: u32 = 32;
 /// (`ah->tpc_enabled = false`, `hw.c:471`; `ath_get_rate_txpower`,
 /// `xmit.c:1189-1190`).
 pub const MAX_RATE_POWER: u8 = 63;
-/// 1 Mbps CCK hardware rate code (`ath9k_legacy_rates`, `common-init.c:100`).
+/// 1 Mbps CCK hardware rate code (`ath9k_legacy_rates`, `common-init.c:103`).
 pub const RATE_CCK_1M: u8 = 0x1B;
-/// 6 Mbps OFDM hardware rate code (`ath9k_legacy_rates`, `common-init.c:104`).
+/// 6 Mbps OFDM hardware rate code (`ath9k_legacy_rates`, `common-init.c:107`).
 pub const RATE_OFDM_6M: u8 = 0x0B;
 
 /// Ring size floor: a one-entry ring cannot hold a frame plus the hardware's
@@ -593,19 +603,28 @@ impl<D: TxDma, M: Mmio> TxRing<D, M> {
     /// 512-byte trigger; `ath9k_hw_resettxqueue` (`mac.c:367-522`) programs
     /// the IFS, retry limits, queue misc and DCU misc registers. Linux resets
     /// all ten queues in `ath9k_hw_init_queues` (`hw.c:1737-1747`); this ring
-    /// owns exactly one queue and leaves the others untouched.
+    /// owns exactly one queue but we program all ten DCU mappings to match upstream.
     pub fn start(&mut self) -> Result<(), TxError> {
         if self.started {
             return Ok(());
         }
+        let q = self.queue;
         let txcfg = self.mmio.read32(AR_TXCFG);
         self.mmio.write32(
             AR_TXCFG,
             (txcfg & !(AR_TXCFG_DMASZ_MASK | AR_FTRIG)) | AR_TXCFG_DMASZ_128B | AR_FTRIG_512B,
         );
 
-        let q = self.queue;
-        self.mmio.write32(ar_dqcumask(q), 1 << q);
+        // Upstream also sets AR_AHB_MODE | AR_AHB_PREFETCH_RD_EN
+        // (hw.c:1202-1203) in ath9k_hw_set_dma.
+        self.mmio.write32(AR_AHB_MODE, AR_AHB_MODE_VAL);
+
+        // Linux resets all ten DCU-to-QCU mappings in ath9k_hw_init_queues
+        // (hw.c:1737-1747): each queue i maps to DCU 1<<i. This ring owns one
+        // queue but we program all ten to match upstream.
+        for i in 0..AR_NUM_QCU {
+            self.mmio.write32(ar_dqcumask(i), 1 << i);
+        }
         self.mmio.write32(
             ar_dlcl_ifs(q),
             (INIT_CWMIN & AR_D_LCL_IFS_CWMIN)
@@ -764,16 +783,23 @@ impl<D: TxDma, M: Mmio> TxRing<D, M> {
         Ok(())
     }
 
-    /// Stop the queue: assert `AR_Q_TXD`, wait (bounded) for the pending
-    /// frames to drain, then release `AR_Q_TXD`.
+    /// Stop the queue: first reap all completed descriptors ([`flush`]),
+    /// then assert `AR_Q_TXD`, wait (bounded) for the pending frames to drain,
+    /// then release `AR_Q_TXD`.
     ///
     /// Mirrors `ath9k_hw_stop_dma_queue` (`mac.c:170-194`). On timeout
     /// `AR_Q_TXD` is left asserted and the ring stays started: the caller
     /// must reset the chip, exactly like a failed RX stop.
+    ///
+    /// The caller should prefer `flush` before `stop` if it wants to observe
+    /// the final statuses; `stop` calls `flush` internally to ensure no
+    /// completed descriptors are left unreaped.
     pub fn stop<Dl: Delay>(&mut self, delay: &mut Dl) -> Result<(), TxError> {
         if !self.started {
             return Ok(());
         }
+        // Reap any completed descriptors before stopping the queue.
+        self.flush(delay)?;
         self.mmio.write32(AR_Q_TXD, 1 << self.queue);
         let mut waited = 0u32;
         while self.pending() {
@@ -784,6 +810,7 @@ impl<D: TxDma, M: Mmio> TxRing<D, M> {
             delay.delay_us(AH_TIME_QUANTUM_US);
             waited = waited.saturating_add(AH_TIME_QUANTUM_US);
         }
+        // Upstream writes 0 to release AR_Q_TXD (mac.c:187).
         self.mmio.write32(AR_Q_TXD, 0);
 
         self.started = false;
@@ -814,14 +841,16 @@ impl<D: TxDma, M: Mmio> TxRing<D, M> {
         self.dma.write_desc(slot, TX_DESC_LINK, 0);
         self.dma.write_desc(slot, TX_DESC_DATA, data);
 
-        let mut ctl0 = (len as u32) & AR_FRAME_LEN;
-        ctl0 |= u32::from(self.tx_power) << AR_XMIT_POWER0_S;
-        if self.no_ack {
-            ctl0 |= AR_NO_ACK;
-        }
+        let ctl0 = (len as u32) & AR_FRAME_LEN | u32::from(self.tx_power) << AR_XMIT_POWER0_S;
         self.dma.write_desc(slot, TX_DESC_CTL0, ctl0);
         // Single buffer, last descriptor: no AR_TxMore (mac.h:372).
-        self.dma.write_desc(slot, TX_DESC_CTL1, len as u32);
+        // AR_NoAck is a ctl1 field (bit 24), not ctl0 (mac.h:377-383,
+        // ar9002_mac.c:263).
+        let mut ctl1 = len as u32;
+        if self.no_ack {
+            ctl1 |= AR_NO_ACK;
+        }
+        self.dma.write_desc(slot, TX_DESC_CTL1, ctl1);
         self.dma.write_desc(
             slot,
             TX_DESC_CTL2,
@@ -836,8 +865,14 @@ impl<D: TxDma, M: Mmio> TxRing<D, M> {
             TX_DESC_CTL7,
             u32::from(self.chain_mask) << AR_CHAIN_SEL0_S,
         );
-        // Series 1..3 carry no tries; their power fields are zero, exactly
-        // what Linux writes from txpower[1..3] (`ar9002_mac.c:311-313`).
+        // AR_FrameType (mac.h:391) is not written: F3 sends only probe
+        // requests (management frames), and the hardware defaults to the
+        // correct frame type for the rate series. Upstream sets it for data
+        // frames with aggregation; not needed for single-fragment mgmt.
+        // Series 1..3 power fields are zero here; upstream writes real
+        // txpower[1..3] from the rate table (`ar9002_mac.c:311-313`). This
+        // crate uses a single rate series (series 0 only), so series 1..3
+        // remain unused and zeroed.
         self.dma.write_desc(slot, TX_DESC_CTL9, 0);
         self.dma.write_desc(slot, TX_DESC_CTL10, 0);
         self.dma.write_desc(slot, TX_DESC_CTL11, 0);
@@ -1234,9 +1269,9 @@ mod tests {
         assert_eq!(dma.desc_word(0, TX_DESC_DATA), 0x2000_0000);
         assert_eq!(
             dma.desc_word(0, TX_DESC_CTL0),
-            36 | (u32::from(MAX_RATE_POWER) << AR_XMIT_POWER0_S) | AR_NO_ACK
+            36 | (u32::from(MAX_RATE_POWER) << AR_XMIT_POWER0_S)
         );
-        assert_eq!(dma.desc_word(0, TX_DESC_CTL1), 36);
+        assert_eq!(dma.desc_word(0, TX_DESC_CTL1), 36 | AR_NO_ACK);
         assert_eq!(dma.desc_word(0, TX_DESC_CTL2), 4 << AR_XMIT_DATA_TRIES0_S);
         assert_eq!(dma.desc_word(0, TX_DESC_CTL3), u32::from(RATE_CCK_1M));
         assert_eq!(dma.desc_word(0, TX_DESC_CTL6), 0);
@@ -1430,7 +1465,11 @@ mod tests {
             .unwrap();
         assert_eq!(len, WILDCARD_PROBE_LEN);
         assert_eq!(&ring.dma().buf(0)[..len], &expected);
-        assert_eq!(ring.dma().desc_word(0, TX_DESC_CTL1), len as u32);
+        // Probe requests are broadcast (no_ack=true), so AR_NO_ACK is set in ctl1.
+        assert_eq!(
+            ring.dma().desc_word(0, TX_DESC_CTL1),
+            len as u32 | AR_NO_ACK
+        );
         assert_eq!(ring.in_flight(), 1);
     }
 

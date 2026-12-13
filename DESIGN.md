@@ -1,4 +1,4 @@
-# DESIGN — F1 probe + F2 RX/scan + AR5416 PHY init (ath-wire)
+# DESIGN — F1 probe + F2 RX/scan + AR5416 PHY init + F3 TX (ath-wire)
 
 Scope: PCI identification → SREV decode → power-on/warm reset → def-EEPROM
 read/validate → MAC + bands/channels (F1); non-EDMA RX ring → descriptor
@@ -195,14 +195,18 @@ masks and the modal calibration bytes cannot be mixed up by the caller.
 - **Buffer size**: 1926 bytes (`IEEE80211_MAX_MPDU_LEN / 2`); the AR5416 has
   `ATH9K_HW_CAP_4KB_SPLITTRANS` (`hw.c:2600-2603`), so neither the buffers
   nor the descriptors need 4 KiB alignment.
-- **Regulatory filtering** is not applied: `regDmn` words are logged raw;
-  channel restriction by domain is deferred until association.
+- **Regulatory filtering** is applied in [`crate::regdom`] (F3): `regDmn[0]` is
+  decoded per `ath/regd.h` `ctl_group` (CTL_FCC=0x10, CTL_ETSI=0x30, CTL_MKK=0x40,
+  CTRY_DEFAULT=0x0000), and `allows_channel` enforces NO_IR/DFS deny per
+  `ath/regd.c`. Unknown domains fail closed (deny all). Channels 12-13 are
+  NO_IR in FCC; 14 is not allowed. Full DFS handling remains for F4+.
 - **Fragmentation/AMPDU**: fragments are dropped, aggregation is a non-goal.
 - **Wedged-MAC detection**: `RxRing::stop` samples `AR_DMADBG_7 & 0x7f0`
   on every poll quantum (`mac.c:713-721`) and returns `Error::MacStuck`
   after two consecutive `0x1c0` reads; it still leaves
   `AR_DIAG_RX_DIS|RX_ABORT` asserted, and the kernel decides whether to
-  reset the chip.
+  reset the chip. The `MacStuck` error variant is produced in `rx.rs`
+  (slice #13); it is defined in `error.rs` for cross-crate visibility.
 - **MIB counters and ANI reset** are not programmed
   (`ath9k_hw_startpcureceive`, `mac.c:675-682`); they belong to the ANI
   subsystem, which is not ported.

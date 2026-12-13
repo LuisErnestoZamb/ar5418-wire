@@ -455,6 +455,7 @@ fn bump(counter: &mut u32) {
 mod tests {
     use super::*;
     use crate::test_support::{MockDelay, MockDma, MockMmio};
+    use std::vec;
     use std::vec::Vec;
 
     fn ring(entries: usize, buf_len: usize) -> RxRing<MockDma> {
@@ -769,9 +770,11 @@ mod tests {
         // clears `AR_CR_RXE` and `AR_DMADBG_7 & 0x7f0` reads `0x1c0`
         // twice in a row; the port reports `Error::MacStuck` so the
         // kernel can decide on a chip reset.
+        // Scripted sequence: first read = 0x140 (not stuck), second = 0x1c0
+        // (first stuck), third = 0x1c0 (second consecutive stuck -> trigger).
         let mut ring = ring(4, 512);
         let mut mmio = MockMmio {
-            dmdbg_7: AR_MC_STATUS_STUCK,
+            dmdbg_7_seq: vec![0x0000_0140, AR_MC_STATUS_STUCK, AR_MC_STATUS_STUCK],
             mac_wedged: true,
             ..MockMmio::default()
         };
@@ -785,8 +788,10 @@ mod tests {
                 status: AR_MC_STATUS_STUCK
             }
         );
-        // Detected on the second quantum, not after the full timeout.
-        assert!(delay.total_us < 1_000);
+        // Detected on the second quantum with stuck value: first quantum
+        // reads 0x140 (no match), second reads 0x1c0 (first match), third
+        // reads 0x1c0 (second consecutive -> trigger). Total = 2 quanta.
+        assert_eq!(delay.total_us, 2 * AH_TIME_QUANTUM_US);
         assert_ne!(
             mmio.diag_sw & (AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT),
             0,
