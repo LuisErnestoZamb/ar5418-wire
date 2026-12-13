@@ -113,8 +113,15 @@ pub const AR_NO_SPUR: u16 = 0x8000;
 /// `AR_EEPROM_MODAL_SPURS` (`eeprom.h:20`) — spur entries per band.
 pub const AR_EEPROM_MODAL_SPURS: usize = 5;
 
-/// Noise-floor good-value limits for one band
-/// (`ar5008_hw_set_nf_limits`, `ar5008_phy.c:1221-1226`).
+/// `ATH_DEFAULT_NOISE_FLOOR` (`hw.h:72`) — the `ah->noise` value before any
+/// measurement.
+pub const ATH_DEFAULT_NOISE_FLOOR: i16 = -95;
+/// `ATH9K_NF_CAL_NOISE_THRESH` (`calib.h:25`) — a measured NF only raises
+/// `ah->noise` when it exceeds `default_nf +` this threshold.
+pub const ATH9K_NF_CAL_NOISE_THRESH: i16 = 6;
+
+/// Noise-floor limits for one band — `struct ath_nf_limits` (`hw.h:755-761`),
+/// as programmed by `ar5008_hw_set_nf_limits` (`ar5008_phy.c:1221-1226`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NfLimits {
     /// `min` — below this the reading is suspect.
@@ -123,6 +130,13 @@ pub struct NfLimits {
     pub nominal: i16,
     /// `max` — above this the reading is clamped (`calib.c:127-133`).
     pub max: i16,
+    /// `cal[AR5416_MAX_CHAINS]` (`hw.h:759`) — per-chain calibrated NF.
+    ///
+    /// `ar5008_hw_set_nf_limits` never writes it for the AR5416, so it stays
+    /// zero and [`default_nf`] falls back to `nominal` (`calib.c:60-70`);
+    /// the field exists so an EEPROM-provided override can be plugged in
+    /// without changing the shape (`calib.c:72-85`).
+    pub cal: [i16; AR5416_MAX_CHAINS],
 }
 
 /// `nf_2g` limits (`ar5008_phy.c:1221-1224`).
@@ -130,6 +144,7 @@ pub const NF_LIMITS_5416_2GHZ: NfLimits = NfLimits {
     min: AR_PHY_CCA_MIN_GOOD_VAL_5416_2GHZ,
     nominal: AR_PHY_CCA_NOM_VAL_5416_2GHZ,
     max: AR_PHY_CCA_MAX_GOOD_VAL_5416_2GHZ,
+    cal: [0; AR5416_MAX_CHAINS],
 };
 
 /// `nf_5g` limits (`ar5008_phy.c:1225-1226`).
@@ -137,7 +152,31 @@ pub const NF_LIMITS_5416_5GHZ: NfLimits = NfLimits {
     min: AR_PHY_CCA_MIN_GOOD_VAL_5416_5GHZ,
     nominal: AR_PHY_CCA_NOM_VAL_5416_5GHZ,
     max: AR_PHY_CCA_MAX_GOOD_VAL_5416_5GHZ,
+    cal: [0; AR5416_MAX_CHAINS],
 };
+
+/// `ath9k_hw_get_default_nf` (`calib.c:60-70`): the per-chain calibrated NF
+/// when non-zero, else the band nominal.
+#[must_use]
+pub const fn default_nf(limits: &NfLimits, chain: usize) -> i16 {
+    let cal = limits.cal[chain];
+    if cal != 0 { cal } else { limits.nominal }
+}
+
+/// `ath9k_hw_getchan_noise` (`calib.c:72-89`): the noise floor used for RSSI
+/// conversion. `nf` is a measured per-chain noise-floor reading (0 = none);
+/// upstream always uses chain 0's default NF for the delta.
+#[must_use]
+pub fn chan_noise(nf: i16, limits: &NfLimits) -> i8 {
+    let mut noise: i16 = ATH_DEFAULT_NOISE_FLOOR;
+    if nf != 0 {
+        let delta = nf - ATH9K_NF_CAL_NOISE_THRESH - default_nf(limits, 0);
+        if delta > 0 {
+            noise += delta;
+        }
+    }
+    noise.clamp(i8::MIN as i16, i8::MAX as i16) as i8
+}
 
 /// The six CCA registers `loadnf` programs — `ar5416_cca_regs`
 /// (`ar5008_phy.c:1346-1353`).
@@ -2452,5 +2491,80 @@ mod tests {
         let mut mmio = MockMmio::default();
         let result = ani_control(&mut mmio, AniCmd::MrcCck, 1);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn chan_noise_defaults_to_minus_95() {
+        // `ath9k_hw_getchan_noise` (`calib.c:72-89`): no measurement (nf=0)
+        // or a measurement below the threshold leaves `ah->noise` at
+        // `ATH_DEFAULT_NOISE_FLOOR` (`hw.h:72`).
+        assert_eq!(chan_noise(0, &NF_LIMITS_5416_2GHZ), -95);
+        assert_eq!(chan_noise(-100, &NF_LIMITS_5416_2GHZ), -95);
+        assert_eq!(chan_noise(-95, &NF_LIMITS_5416_5GHZ), -95);
+    }
+
+    #[test]
+    fn chan_noise_raises_only_above_the_threshold() {
+        // 2 GHz nominal is -90 (`ar5008_phy.c:1223`): delta = nf - 6 - (-90).
+        assert_eq!(chan_noise(-80, &NF_LIMITS_5416_2GHZ), -91); // delta = 4
+        assert_eq!(chan_noise(-85, &NF_LIMITS_5416_2GHZ), -95); // delta = -1
+        // 5 GHz nominal is -100 (`ar5008_phy.c:1226`).
+        assert_eq!(chan_noise(-90, &NF_LIMITS_5416_5GHZ), -91); // delta = 4
+    }
+
+    #[test]
+    fn chan_noise_uses_per_chain_calibration_override() {
+        // `ath9k_hw_get_default_nf` (`calib.c:60-70`): a non-zero `cal[0]`
+        // (EEPROM-provided per-chain override) beats the band nominal.
+        let mut limits = NF_LIMITS_5416_2GHZ;
+        limits.cal[0] = -85;
+        assert_eq!(default_nf(&limits, 0), -85);
+        assert_eq!(default_nf(&limits, 1), -90); // untouched chain: nominal
+        // delta = -80 - 6 - (-85) = -1 → stays at the default.
+        assert_eq!(chan_noise(-80, &limits), -95);
+        // delta = -70 - 6 - (-85) = 9 → -86.
+        assert_eq!(chan_noise(-70, &limits), -86);
+    }
+
+    #[test]
+    fn nf_load_programs_the_low_field_and_getnf_reads_the_measured_field() {
+        // `loadnf` writes the programmable NF into bits 0..8 of each CCA
+        // register (`((u32) nfval << 1) & 0x1ff`, mask `0x1ff`,
+        // `calib.c:279`); `ar5008_hw_do_getnf` reads the *measured* minCCApwr
+        // from bits 19..27 (`AR_PHY_MINCCA_PWR`, `ar9002_phy.h:130-131`,
+        // `ar5008_phy.c:1136-1138`) and sign-extends 9 bits.
+        let mut mmio = MockMmio::default();
+        let mut delay = crate::test_support::MockDelay::default();
+        let chan = NfChannel {
+            rx_chainmask: 0x7,
+            ht40: false,
+            limits: NF_LIMITS_5416_2GHZ,
+        };
+        loadnf(&mut mmio, &mut delay, &chan, 1_000).unwrap();
+
+        // Nominal 2 GHz NF is -90: (-90 << 1) & 0x1ff = 0x14c is loaded into
+        // the low field of every main-chain CCA register (`calib.c:279`),
+        // then the max-CCA sentinel -50 (0x19c in the low field) is restored at the end
+        // (`calib.c:352-361`).
+        let writes = mmio.writes();
+        assert!(
+            writes
+                .iter()
+                .any(|(r, v)| *r == AR_PHY_CCA && v & 0x1ff == 0x14c)
+        );
+        let last = writes
+            .iter()
+            .rposition(|(r, _)| *r == AR_PHY_CCA)
+            .map(|i| writes[i].1)
+            .unwrap_or(0);
+        assert_eq!(last & 0x1ff, 0x19c); // (-50 << 1) & 0x1ff
+
+        // Emulate the hardware measurement landing in the high field:
+        // raw 0x14c sign-extended from 9 bits = -180.
+        mmio.set_reg(AR_PHY_CCA, 0x14c << AR_PHY_MINCCA_PWR.trailing_zeros());
+        let nf = getnf(&mut mmio, false);
+        assert_eq!(nf[0], -180);
+        // Extension readings are skipped on HT20 (`ar5008_phy.c:1145-1146`).
+        assert_eq!(nf[3], 0);
     }
 }

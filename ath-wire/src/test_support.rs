@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::vec;
 use std::vec::Vec;
 
+use crate::ani::AR_PHY_AGC_CONTROL_NF;
 use crate::eeprom::{
     BASE_HEADER_WORDS, DEF_MODAL_2G_WORD, DEF_MODAL_5G_WORD, MODAL_DB_WORD, MODAL_OB_WORD,
 };
@@ -254,11 +255,15 @@ impl Mmio for MockMmio {
                 }
             }
             _ => {
-                // The hardware clears the AGC calibration request by itself
-                // (`ar9002_calib.c:869-872`); the mock only keeps it set when
-                // the test asks for a timeout.
+                // The hardware clears the AGC calibration request
+                // (`ar9002_calib.c:869-872`) and the noise-floor calibration
+                // request (`calib.c:286-294,310-317`) by itself; the mock only
+                // keeps them set when the test asks for a timeout.
                 if offset == AR9002_PHY_AGC_CONTROL && !self.agc_cal_stuck {
-                    self.regs.insert(offset, value & !AR_PHY_AGC_CONTROL_CAL);
+                    self.regs.insert(
+                        offset,
+                        value & !(AR_PHY_AGC_CONTROL_CAL | AR_PHY_AGC_CONTROL_NF),
+                    );
                 } else {
                     self.regs.insert(offset, value);
                 }

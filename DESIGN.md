@@ -70,8 +70,11 @@ unfinished parts of the dynamic PHY cannot be mistaken for done.
    of `0x90` or above (`mac.c:620-622`), `AR_RxMore` (fragments) or lengths
    outside the buffer are dropped and counted; the descriptor is still
    recycled. RSSI is `ah->noise + raw` (`common.c:271`), and `ah->noise`
-   starts at `ATH_DEFAULT_NOISE_FLOOR` = `-95` (`hw.h:72`); an
-   `AR_PostDelimCRCErr` reports `ATH9K_RSSI_BAD` instead (`mac.c:544-551`).
+   starts at `ATH_DEFAULT_NOISE_FLOOR` = `-95` (`hw.h:72`) until
+   `ani::loadnf`/`getnf` + `ani::chan_noise` (`calib.c:72-89`) provide a
+   measured value through `RxRing::set_noise_floor`; per-antenna RSSI comes
+   from status0 (`mac.h:522-527`). An `AR_PostDelimCRCErr` reports
+   `ATH9K_RSSI_BAD` instead (`mac.c:544-551`).
 6. **Parsing** (`wlan.rs`): beacon/probe-response only; SSID (inline
    `Ssid`, max 32), DS channel, capability, interval, TSF, HT presence and a
    bounded RSN summary (version, group cipher, up to four pairwise/AKM
@@ -211,10 +214,14 @@ restore_chainmask`, with the board-value steps skipped when no
   host-tested, but QEMU does not emulate the AR5418, so a real beacon
   counter has never been observed. F2 acceptance (beacons > 0 on the
   MacBook2,1) remains open and is tracked in its own issue.
-- **Antenna/RSSI mapping**: F2 reports the combined RSSI byte with the
-  `-95` default noise floor (`hw.h:72`); per-antenna RSSI
-  (`AR_RxRSSIAnt0*`, `mac.h:522-527,549-556`) and the measured noise floor
-  (`ani::loadnf`, `calib.c:78-89`) are tracked in their own issue.
+- **Antenna/RSSI mapping**: `RxFrameInfo` carries the combined RSSI plus
+  per-antenna `rssi_ant[3]` from `AR_RxRSSIAnt00/01/02` (status0,
+  `mac.h:522-527`), all converted with `noise + raw` (`common.c:271`). The
+  noise floor defaults to `ATH_DEFAULT_NOISE_FLOOR` = -95 (`hw.h:72`) and is
+  raised from a measured NF via `RxRing::set_noise_floor(ani::chan_noise(
+  getnf(...), limits))` (`calib.c:72-89`); `NfLimits.cal[]` is the per-chain
+  EEPROM override hook (`calib.c:60-70`). No hardware reading has validated
+  the numbers yet — that is the F2 hardware issue.
 - **IRQ path**: `intr.rs` provides the mask/classify/enable/ack logic and
   `RxConfig::interrupt` sets `AR_RxIntrReq` in `ds_ctl1` (`mac.h:519`), but
   the ISR itself lives in the kernel (`#![forbid(unsafe_code)]` here);
@@ -238,7 +245,7 @@ restore_chainmask`, with the board-value steps skipped when no
 
 ## Verification status
 
-Host: `cargo test` (155 tests), `fmt --check`, `clippy -D warnings`,
+Host: `cargo test` (161 tests), `fmt --check`, `clippy -D warnings`,
 `cargo check --target x86_64-unknown-none`. Hardware: **pending** — QEMU does
 not emulate AR5418; F1 acceptance is the log line on the MacBook2,1 and F2
 acceptance is a non-zero beacon/scan counter on real hardware.

@@ -24,6 +24,7 @@
 //! are cleared. This mirrors Linux and avoids the hardware overwriting a
 //! descriptor the CPU has not consumed yet.
 
+use crate::ani::ATH_DEFAULT_NOISE_FLOOR;
 use crate::error::Error;
 use crate::platform::{Delay, DmaDir, Mmio, RxDma};
 use crate::regs::{
@@ -32,10 +33,11 @@ use crate::regs::{
     AR_MC_STATUS, AR_MC_STATUS_STUCK, AR_OBS_BUS_1, AR_OBS_BUS_1_RX_STATE, AR_PHY_ERR,
     AR_RX_CRC_ERR, AR_RX_DONE, AR_RX_ERRORS, AR_RX_FILTER, AR_RX_FILTER_BCAST, AR_RX_FILTER_BEACON,
     AR_RX_FILTER_MCAST, AR_RX_FILTER_UCAST, AR_RX_FRAME_OK, AR_RX_MORE, AR_RX_PHY_ERR,
-    AR_RX_POST_DELIM_CRC_ERR, AR_RX_RATE, AR_RX_RATE_INVALID, AR_RX_RATE_S, AR_RX_RSSI_COMBINED,
-    AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXCFG_DMASZ_128B, AR_RXCFG_DMASZ_MASK, AR_RXCFG_ZLFDMA,
-    AR_RXDP, ATH9K_RSSI_BAD, RX_DESC_CTL0, RX_DESC_CTL1, RX_DESC_DATA, RX_DESC_LINK, RX_STATUS0,
-    RX_STATUS1, RX_STATUS2, RX_STATUS4, RX_STATUS8,
+    AR_RX_POST_DELIM_CRC_ERR, AR_RX_RATE, AR_RX_RATE_INVALID, AR_RX_RATE_S, AR_RX_RSSI_ANT00,
+    AR_RX_RSSI_ANT00_S, AR_RX_RSSI_ANT01, AR_RX_RSSI_ANT01_S, AR_RX_RSSI_ANT02, AR_RX_RSSI_ANT02_S,
+    AR_RX_RSSI_COMBINED, AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXCFG_DMASZ_128B, AR_RXCFG_DMASZ_MASK,
+    AR_RXCFG_ZLFDMA, AR_RXDP, ATH9K_RSSI_BAD, RX_DESC_CTL0, RX_DESC_CTL1, RX_DESC_DATA,
+    RX_DESC_LINK, RX_STATUS0, RX_STATUS1, RX_STATUS2, RX_STATUS4, RX_STATUS8,
 };
 
 /// `sizeof(struct ar5416_desc)` (`mac.h:276-316`): the descriptor stride the
@@ -121,9 +123,19 @@ pub struct RxFrameInfo {
     /// The hardware reports a raw byte; upstream converts it with
     /// `rxs->signal = ah->noise + rs_rssi` (`common.c:271`), where
     /// `ah->noise` starts at `ATH_DEFAULT_NOISE_FLOOR` (`hw.h:72`, i.e.
-    /// `-95`) and is only raised by an EEPROM noise-floor override
-    /// (`calib.c:72-85`) that this crate does not implement.
+    /// `-95`) and is raised from a measured NF via
+    /// [`crate::ani::chan_noise`] (`calib.c:72-89`); the ring's value is set
+    /// with [`RxRing::set_noise_floor`].
     pub rssi: i8,
+    /// Per-antenna RSSI in dBm, chains 0..=2.
+    ///
+    /// Raw bytes from `AR_RxRSSIAnt00/01/02` (status0, `mac.h:522-527`) and
+    /// `AR_RxRSSIAnt10/11/12` (status4, `mac.h:549-554`); status0 carries
+    /// the chain-0..2 main values, status4 the extension values. Upstream
+    /// only converts the combined byte, so this is the crate's diagnostic
+    /// view with the same `noise + raw` conversion. All three are
+    /// [`ATH9K_RSSI_BAD`] when the hardware could not measure the signal.
+    pub rssi_ant: [i8; 3],
     /// 32-bit TSF snapshot from `ds_rxstatus2` (`mac.h:538`).
     pub tsf: u32,
 }
@@ -139,6 +151,7 @@ pub struct RxRing<R: RxDma> {
     tail: usize,
     desc0: u32,
     started: bool,
+    noise_floor: i16,
     stats: RxStats,
 }
 
@@ -168,6 +181,7 @@ impl<R: RxDma> RxRing<R> {
             tail: config.entries - 1,
             desc0,
             started: false,
+            noise_floor: ATH_DEFAULT_NOISE_FLOOR,
             stats: RxStats::default(),
         };
         ring.init_descriptors()?;
@@ -315,13 +329,31 @@ impl<R: RxDma> RxRing<R> {
 
         let rate = ((status0 & AR_RX_RATE) >> AR_RX_RATE_S) as u8;
         let rssi_raw = ((status4 & AR_RX_RSSI_COMBINED) >> AR_RX_RSSI_COMBINED_S) as u8;
+        // Per-antenna raw bytes: main chains 0..=2 in status0
+        // (`AR_RxRSSIAnt00/01/02`, `mac.h:522-527`). The `AR_RxRSSIAnt1*`
+        // fields of status4 (`mac.h:549-554`) are the HT40 extension-chain
+        // values and stay zero on HT20, so they are not mixed in.
+        let ant = [
+            ((status0 & AR_RX_RSSI_ANT00) >> AR_RX_RSSI_ANT00_S) as u8,
+            ((status0 & AR_RX_RSSI_ANT01) >> AR_RX_RSSI_ANT01_S) as u8,
+            ((status0 & AR_RX_RSSI_ANT02) >> AR_RX_RSSI_ANT02_S) as u8,
+        ];
         // `AR_PostDelimCRCErr` means the hardware could not measure the
         // signal; upstream reports `ATH9K_RSSI_BAD` instead of a bogus
         // value (`mac.c:544-551`).
         let rssi = if status8 & AR_RX_POST_DELIM_CRC_ERR != 0 {
             ATH9K_RSSI_BAD
         } else {
-            rssi_dbm(rssi_raw)
+            rssi_dbm(rssi_raw, self.noise_floor)
+        };
+        let rssi_ant = if status8 & AR_RX_POST_DELIM_CRC_ERR != 0 {
+            [ATH9K_RSSI_BAD; 3]
+        } else {
+            [
+                rssi_dbm(ant[0], self.noise_floor),
+                rssi_dbm(ant[1], self.noise_floor),
+                rssi_dbm(ant[2], self.noise_floor),
+            ]
         };
         let tsf = status2;
         let len = (status1 & AR_DATA_LEN) as usize;
@@ -373,6 +405,7 @@ impl<R: RxDma> RxRing<R> {
                         len: frame_len,
                         rate,
                         rssi,
+                        rssi_ant,
                         tsf,
                     }))
                 }
@@ -405,6 +438,19 @@ impl<R: RxDma> RxRing<R> {
         self.dma.sync(DmaDir::ToDevice);
         self.tail = slot;
         Ok(())
+    }
+
+    /// Set `ah->noise` — the noise floor the RSSI conversion adds
+    /// (`common.c:271`). Feed it [`crate::ani::chan_noise`] over a measured
+    /// [`crate::ani::getnf`] reading; until then it stays at
+    /// `ATH_DEFAULT_NOISE_FLOOR` (`hw.h:72`).
+    pub fn set_noise_floor(&mut self, noise_floor: i16) {
+        self.noise_floor = noise_floor;
+    }
+
+    /// The current noise floor used for RSSI conversion.
+    pub fn noise_floor(&self) -> i16 {
+        self.noise_floor
     }
 
     /// Hardware counters since ring creation.
@@ -443,8 +489,9 @@ fn checked_addr(addr: u64, slot: usize) -> Result<u32, Error> {
     u32::try_from(addr).map_err(|_| Error::DmaAddressTooHigh { slot, addr })
 }
 
-fn rssi_dbm(raw: u8) -> i8 {
-    (i16::from(raw) - 95).clamp(-128, 127) as i8
+/// `rxs->signal = ah->noise + rs_rssi` (`common.c:271`).
+fn rssi_dbm(raw: u8, noise_floor: i16) -> i8 {
+    (noise_floor + i16::from(raw)).clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8
 }
 
 fn bump(counter: &mut u32) {
@@ -578,6 +625,54 @@ mod tests {
         let mut out = [0u8; 128];
         let info = ring.next(&mut out).unwrap().expect("frame should arrive");
         assert_eq!(info.rssi, ATH9K_RSSI_BAD);
+        assert_eq!(info.rssi_ant, [ATH9K_RSSI_BAD; 3]);
+    }
+
+    #[test]
+    fn reports_per_antenna_rssi_from_status0() {
+        // `AR_RxRSSIAnt00/01/02` are bits 0..7, 8..15, 16..23 of status0
+        // (`mac.h:522-527`); the conversion is the same `noise + raw`
+        // (`common.c:271`) as the combined value.
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        let payload = frame(60);
+        ring.dma_mut()
+            .inject_frame(0, &payload, 0x0B, 0xB0, 0x1234_5678);
+        ring.dma_mut().set_status(
+            0,
+            RX_STATUS0,
+            (0x0B_u32 << AR_RX_RATE_S) | 0x50 | (0x60 << 8) | (0x70 << 16),
+        );
+
+        let mut out = [0u8; 128];
+        let info = ring.next(&mut out).unwrap().expect("frame should arrive");
+        assert_eq!(info.rssi, 81); // 0xB0 - 95
+        assert_eq!(info.rssi_ant, [-15, 1, 17]); // 0x50/0x60/0x70 - 95
+    }
+
+    #[test]
+    fn measured_noise_floor_shifts_reported_rssi() {
+        // `ath9k_hw_getchan_noise` (`calib.c:72-89`): a measured NF of -80
+        // over the 2 GHz nominal -90 raises `ah->noise` by
+        // -80 - 6 - (-90) = 4, i.e. to -91.
+        let noise = crate::ani::chan_noise(-80, &crate::ani::NF_LIMITS_5416_2GHZ);
+        assert_eq!(noise, -91);
+
+        let mut ring = ring(4, 512);
+        assert_eq!(ring.noise_floor(), crate::ani::ATH_DEFAULT_NOISE_FLOOR);
+        ring.set_noise_floor(i16::from(noise));
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        let payload = frame(60);
+        ring.dma_mut()
+            .inject_frame(0, &payload, 0x0B, 0xB0, 0x1234_5678);
+
+        let mut out = [0u8; 128];
+        let info = ring.next(&mut out).unwrap().expect("frame should arrive");
+        assert_eq!(info.rssi, 85); // noise(-91) + raw(0xB0=176) (`common.c:271`)
     }
 
     #[test]

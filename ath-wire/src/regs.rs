@@ -315,6 +315,30 @@ pub const AR_RX_RATE_INVALID: u8 = 0x90;
 pub const AR_RX_RSSI_COMBINED: u32 = 0xFF00_0000;
 /// `AR_RxRSSICombined_S` (`mac.h:556`).
 pub const AR_RX_RSSI_COMBINED_S: u32 = 24;
+/// `AR_RxRSSIAnt00` (`mac.h:522`) — chain-0 RSSI, bits 0..7 of status0.
+pub const AR_RX_RSSI_ANT00: u32 = 0x0000_00FF;
+/// `AR_RxRSSIAnt00_S` (`mac.h:523`).
+pub const AR_RX_RSSI_ANT00_S: u32 = 0;
+/// `AR_RxRSSIAnt01` (`mac.h:524`) — chain-1 RSSI, bits 8..15 of status0.
+pub const AR_RX_RSSI_ANT01: u32 = 0x0000_FF00;
+/// `AR_RxRSSIAnt01_S` (`mac.h:525`).
+pub const AR_RX_RSSI_ANT01_S: u32 = 8;
+/// `AR_RxRSSIAnt02` (`mac.h:526`) — chain-2 RSSI, bits 16..23 of status0.
+pub const AR_RX_RSSI_ANT02: u32 = 0x00FF_0000;
+/// `AR_RxRSSIAnt02_S` (`mac.h:527`).
+pub const AR_RX_RSSI_ANT02_S: u32 = 16;
+/// `AR_RxRSSIAnt10` (`mac.h:549`) — chain-0 RSSI, bits 0..7 of status4.
+pub const AR_RX_RSSI_ANT10: u32 = 0x0000_00FF;
+/// `AR_RxRSSIAnt10_S` (`mac.h:550`).
+pub const AR_RX_RSSI_ANT10_S: u32 = 0;
+/// `AR_RxRSSIAnt11` (`mac.h:551`) — chain-1 RSSI, bits 8..15 of status4.
+pub const AR_RX_RSSI_ANT11: u32 = 0x0000_FF00;
+/// `AR_RxRSSIAnt11_S` (`mac.h:552`).
+pub const AR_RX_RSSI_ANT11_S: u32 = 8;
+/// `AR_RxRSSIAnt12` (`mac.h:553`) — chain-2 RSSI, bits 16..23 of status4.
+pub const AR_RX_RSSI_ANT12: u32 = 0x00FF_0000;
+/// `AR_RxRSSIAnt12_S` (`mac.h:554`).
+pub const AR_RX_RSSI_ANT12_S: u32 = 16;
 /// `AR_RxDone` (`mac.h:562`) — descriptor complete.
 pub const AR_RX_DONE: u32 = 0x0000_0001;
 /// `AR_RxFrameOK` (`mac.h:563`) — frame passed CRC/decrypt checks.

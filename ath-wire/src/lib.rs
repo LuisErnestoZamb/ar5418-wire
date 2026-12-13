@@ -153,11 +153,12 @@ pub mod tx;
 pub mod wlan;
 
 pub use ani::{
-    AniCmd, AniConfig, AniDefault, AniMonitorInput, AniMonitorOutput, AniState, AniStats,
-    BoardValues, CycleCounters, MibStats, NF_LIMITS_5416_2GHZ, NF_LIMITS_5416_5GHZ,
-    NUM_NF_READINGS, NfChannel, NfLimits, ani_control, ani_init, ani_monitor, ani_reset,
-    disable_mib_counters, enable_mib_counters, getnf, loadnf, parse_board_values,
-    read_board_values, set_board_values, set_delta_slope, spur_mitigate, start_nfcal,
+    ATH_DEFAULT_NOISE_FLOOR, ATH9K_NF_CAL_NOISE_THRESH, AniCmd, AniConfig, AniDefault,
+    AniMonitorInput, AniMonitorOutput, AniState, AniStats, BoardValues, CycleCounters, MibStats,
+    NF_LIMITS_5416_2GHZ, NF_LIMITS_5416_5GHZ, NUM_NF_READINGS, NfChannel, NfLimits, ani_control,
+    ani_init, ani_monitor, ani_reset, chan_noise, default_nf, disable_mib_counters,
+    enable_mib_counters, getnf, loadnf, parse_board_values, read_board_values, set_board_values,
+    set_delta_slope, spur_mitigate, start_nfcal,
 };
 pub use channel::{Band, Bands, CHANNELS_2GHZ, CHANNELS_5GHZ, Channel};
 pub use eeprom::{EepromBaseHeader, EepromInfo, ModalCal};
