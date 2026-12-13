@@ -164,6 +164,58 @@ pub const AR_RXCFG_DMASZ_128B: u32 = 5;
 /// `ath9k_hw_setrxfilter` when `ATH9K_RX_FILTER_PHYERR` is not requested
 /// (`hw.c:2896-2902`).
 pub const AR_PHY_ERR: u32 = 0x810C;
+/// `AR_PHY_ERR_1` (`reg.h:1853`) — OFDM PHY error counter.
+pub const AR_PHY_ERR_1: u32 = 0x812C;
+/// `AR_PHY_ERR_1_COUNT` (`reg.h:1854`) — mask for OFDM PHY error count.
+pub const AR_PHY_ERR_1_COUNT: u32 = 0x00FF_FFFF;
+/// `AR_PHY_ERR_MASK_1` (`reg.h:1855`) — OFDM PHY error mask.
+pub const AR_PHY_ERR_MASK_1: u32 = 0x8130;
+/// `AR_PHY_ERR_2` (`reg.h:1857`) — CCK PHY error counter.
+pub const AR_PHY_ERR_2: u32 = 0x8134;
+/// `AR_PHY_ERR_2_COUNT` (`reg.h:1858`) — mask for CCK PHY error count.
+pub const AR_PHY_ERR_2_COUNT: u32 = 0x00FF_FFFF;
+/// `AR_PHY_ERR_MASK_2` (`reg.h:1859`) — CCK PHY error mask.
+pub const AR_PHY_ERR_MASK_2: u32 = 0x8138;
+/// `AR_PHY_ERR_OFDM_TIMING` (`reg.h:1820`) — OFDM timing error bit.
+pub const AR_PHY_ERR_OFDM_TIMING: u32 = 0x0002_0000;
+/// `AR_PHY_ERR_CCK_TIMING` (`reg.h:1821`) — CCK timing error bit.
+pub const AR_PHY_ERR_CCK_TIMING: u32 = 0x0200_0000;
+/// `AR_FILT_OFDM` (`reg.h:1847`) — OFDM filter register.
+pub const AR_FILT_OFDM: u32 = 0x8124;
+/// `AR_FILT_OFDM_COUNT` (`reg.h:1848`) — OFDM filter count mask.
+pub const AR_FILT_OFDM_COUNT: u32 = 0x00FF_FFFF;
+/// `AR_FILT_CCK` (`reg.h:1850`) — CCK filter register.
+pub const AR_FILT_CCK: u32 = 0x8128;
+/// `AR_FILT_CCK_COUNT` (`reg.h:1851`) — CCK filter count mask.
+pub const AR_FILT_CCK_COUNT: u32 = 0x00FF_FFFF;
+/// `AR_MIBC` (`reg.h:40` ath/reg.h) — MIB control register.
+pub const AR_MIBC: u32 = 0x0040;
+/// `AR_MIBC_COW` (`reg.h:41` ath/reg.h) — counter overflow wrap.
+pub const AR_MIBC_COW: u32 = 0x0000_0001;
+/// `AR_MIBC_FMC` (`reg.h:42` ath/reg.h) — freeze MIB counters.
+pub const AR_MIBC_FMC: u32 = 0x0000_0002;
+/// `AR_MIBC_CMC` (`reg.h:43` ath/reg.h) — clear MIB counters.
+pub const AR_MIBC_CMC: u32 = 0x0000_0004;
+/// `AR_MIBC_MCS` (`reg.h:44` ath/reg.h) — MIB counter strobe.
+pub const AR_MIBC_MCS: u32 = 0x0000_0008;
+/// `AR_CCCNT` (`reg.h:49` ath/reg.h) — cycle counter.
+pub const AR_CCCNT: u32 = 0x80F8;
+/// `AR_RCCNT` (`reg.h:48` ath/reg.h) — receive cycle counter.
+pub const AR_RCCNT: u32 = 0x80F4;
+/// `AR_RFCNT` (`reg.h:47` ath/reg.h) — receive frame counter.
+pub const AR_RFCNT: u32 = 0x80F0;
+/// `AR_TFCNT` (`reg.h:46` ath/reg.h) — transmit frame counter.
+pub const AR_TFCNT: u32 = 0x80EC;
+/// `AR_RTS_OK` (`reg.h:1767`) — RTS success counter.
+pub const AR_RTS_OK: u32 = 0x8088;
+/// `AR_RTS_FAIL` (`reg.h:1768`) — RTS failure counter.
+pub const AR_RTS_FAIL: u32 = 0x808C;
+/// `AR_ACK_FAIL` (`reg.h:1769`) — ACK failure counter.
+pub const AR_ACK_FAIL: u32 = 0x8090;
+/// `AR_FCS_FAIL` (`reg.h:1770`) — FCS failure counter.
+pub const AR_FCS_FAIL: u32 = 0x8094;
+/// `AR_BEACON_CNT` (`reg.h:1771`) — beacon counter.
+pub const AR_BEACON_CNT: u32 = 0x8098;
 /// `AR_RX_FILTER` (`reg.h:1675`) — PCU receive filter.
 pub const AR_RX_FILTER: u32 = 0x803C;
 /// `ATH9K_RX_FILTER_UCAST` (`mac.h:643`).
@@ -339,6 +391,18 @@ pub const AR_PHY_RX_CHAINMASK: u32 = 0x99A4;
 pub const AR_PHY_CCK_TX_CTRL: u32 = 0xA204;
 /// `AR_PHY_CCK_TX_CTRL_JAPAN` (`ar9002_phy.h:414`).
 pub const AR_PHY_CCK_TX_CTRL_JAPAN: u32 = 0x0000_0010;
+/// `AR_PHY_FIND_SIG` (`ar9002_phy.h:113`).
+pub const AR_PHY_FIND_SIG: u32 = 0x9858;
+/// `AR_PHY_FIND_SIG_FIRSTEP` (`ar9002_phy.h:114`).
+pub const AR_PHY_FIND_SIG_FIRSTEP: u32 = 0x0003_F000;
+/// `AR_PHY_FIND_SIG_FIRSTEP_S` (`ar9002_phy.h:115`).
+pub const AR_PHY_FIND_SIG_FIRSTEP_S: u32 = 12;
+/// `AR_PHY_CCK_DETECT` (`ar9002_phy.h:418`).
+pub const AR_PHY_CCK_DETECT: u32 = 0xA208;
+/// `AR_PHY_CCK_DETECT_WEAK_SIG_THR_CCK` (`ar9002_phy.h:419`).
+pub const AR_PHY_CCK_DETECT_WEAK_SIG_THR_CCK: u32 = 0x0000_003F;
+/// `AR_PHY_CCK_DETECT_WEAK_SIG_THR_CCK_S` (`ar9002_phy.h:420`).
+pub const AR_PHY_CCK_DETECT_WEAK_SIG_THR_CCK_S: u32 = 0;
 /// `AR_PHY_ANALOG_SWAP` (`ar9002_phy.h:540`).
 pub const AR_PHY_ANALOG_SWAP: u32 = 0xA268;
 /// `AR_PHY_SWAP_ALT_CHAIN` (`ar9002_phy.h:541`).

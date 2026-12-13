@@ -124,6 +124,7 @@ extern crate std;
 #[cfg(test)]
 mod test_support;
 
+pub mod ani;
 pub mod channel;
 pub mod eeprom;
 pub mod error;
@@ -140,6 +141,13 @@ pub mod scan;
 pub mod tx;
 pub mod wlan;
 
+pub use ani::{
+    AniCmd, AniConfig, AniDefault, AniMonitorInput, AniMonitorOutput, AniState, AniStats,
+    BoardValues, CycleCounters, MibStats, NF_LIMITS_5416_2GHZ, NF_LIMITS_5416_5GHZ,
+    NUM_NF_READINGS, NfChannel, NfLimits, ani_control, ani_init, ani_monitor, ani_reset,
+    disable_mib_counters, enable_mib_counters, getnf, loadnf, parse_board_values,
+    read_board_values, set_board_values, set_delta_slope, spur_mitigate, start_nfcal,
+};
 pub use channel::{Band, Bands, CHANNELS_2GHZ, CHANNELS_5GHZ, Channel};
 pub use eeprom::{EepromBaseHeader, EepromInfo, ModalCal};
 pub use error::Error;
