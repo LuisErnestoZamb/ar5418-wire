@@ -32,12 +32,12 @@ use crate::regs::{
     AR_DIAG_RX_ABORT, AR_DIAG_RX_DIS, AR_DIAG_SW, AR_DMADBG_7, AR_MACMISC, AR_MACMISC_OBS_ENABLE,
     AR_MC_STATUS, AR_MC_STATUS_STUCK, AR_OBS_BUS_1, AR_OBS_BUS_1_RX_STATE, AR_PHY_ERR,
     AR_RX_CRC_ERR, AR_RX_DONE, AR_RX_ERRORS, AR_RX_FILTER, AR_RX_FILTER_BCAST, AR_RX_FILTER_BEACON,
-    AR_RX_FILTER_MCAST, AR_RX_FILTER_UCAST, AR_RX_FRAME_OK, AR_RX_MORE, AR_RX_PHY_ERR,
-    AR_RX_POST_DELIM_CRC_ERR, AR_RX_RATE, AR_RX_RATE_INVALID, AR_RX_RATE_S, AR_RX_RSSI_ANT00,
-    AR_RX_RSSI_ANT00_S, AR_RX_RSSI_ANT01, AR_RX_RSSI_ANT01_S, AR_RX_RSSI_ANT02, AR_RX_RSSI_ANT02_S,
-    AR_RX_RSSI_COMBINED, AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXCFG_DMASZ_128B, AR_RXCFG_DMASZ_MASK,
-    AR_RXCFG_ZLFDMA, AR_RXDP, ATH9K_RSSI_BAD, RX_DESC_CTL0, RX_DESC_CTL1, RX_DESC_DATA,
-    RX_DESC_LINK, RX_STATUS0, RX_STATUS1, RX_STATUS2, RX_STATUS4, RX_STATUS8,
+    AR_RX_FILTER_MCAST, AR_RX_FILTER_UCAST, AR_RX_FRAME_OK, AR_RX_INTR_REQ, AR_RX_MORE,
+    AR_RX_PHY_ERR, AR_RX_POST_DELIM_CRC_ERR, AR_RX_RATE, AR_RX_RATE_INVALID, AR_RX_RATE_S,
+    AR_RX_RSSI_ANT00, AR_RX_RSSI_ANT00_S, AR_RX_RSSI_ANT01, AR_RX_RSSI_ANT01_S, AR_RX_RSSI_ANT02,
+    AR_RX_RSSI_ANT02_S, AR_RX_RSSI_COMBINED, AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXCFG_DMASZ_128B,
+    AR_RXCFG_DMASZ_MASK, AR_RXCFG_ZLFDMA, AR_RXDP, ATH9K_RSSI_BAD, RX_DESC_CTL0, RX_DESC_CTL1,
+    RX_DESC_DATA, RX_DESC_LINK, RX_STATUS0, RX_STATUS1, RX_STATUS2, RX_STATUS4, RX_STATUS8,
 };
 
 /// `sizeof(struct ar5416_desc)` (`mac.h:276-316`): the descriptor stride the
@@ -82,6 +82,13 @@ pub struct RxConfig {
     pub buf_len: usize,
     /// Deadline for the RX-idle wait in [`RxRing::stop`].
     pub timeout_us: u32,
+    /// Set `AR_RxIntrReq` (`mac.h:519`) in every descriptor's `ds_ctl1`
+    /// (`ath9k_hw_setuprxdesc`, `ar9002_mac.c:412-413`) so each received
+    /// frame raises an interrupt. Off by default: upstream's RX ring is
+    /// polled (`ath_rx_buf_link`, `recv.c:59-61` passes flags = 0) and the
+    /// per-descriptor interrupt is only consumed with
+    /// `ATH9K_RXDESC_INTREQ` (`mac.h:274`).
+    pub interrupt: bool,
 }
 
 impl Default for RxConfig {
@@ -90,6 +97,7 @@ impl Default for RxConfig {
             entries: 64,
             buf_len: DEFAULT_RX_BUF_LEN,
             timeout_us: AH_WAIT_TIMEOUT_US,
+            interrupt: false,
         }
     }
 }
@@ -147,6 +155,7 @@ pub struct RxRing<R: RxDma> {
     entries: usize,
     buf_len: usize,
     timeout_us: u32,
+    interrupt: bool,
     next: usize,
     tail: usize,
     desc0: u32,
@@ -177,6 +186,7 @@ impl<R: RxDma> RxRing<R> {
             entries: config.entries,
             buf_len: config.buf_len,
             timeout_us: config.timeout_us,
+            interrupt: config.interrupt,
             next: 0,
             tail: config.entries - 1,
             desc0,
@@ -189,13 +199,19 @@ impl<R: RxDma> RxRing<R> {
     }
 
     fn init_descriptors(&mut self) -> Result<(), Error> {
+        // `ath9k_hw_setuprxdesc` (`ar9002_mac.c:406-417`): `ds_ctl1 = size &
+        // AR_BufLen`, plus `AR_RxIntrReq` when interrupt-on-RX is requested.
+        let intr_req = if self.interrupt { AR_RX_INTR_REQ } else { 0 };
         for slot in 0..self.entries {
             let data = checked_addr(self.dma.buf_phys(slot), slot)?;
             self.dma.write_desc(slot, RX_DESC_LINK, 0);
             self.dma.write_desc(slot, RX_DESC_DATA, data);
             self.dma.write_desc(slot, RX_DESC_CTL0, 0);
-            self.dma
-                .write_desc(slot, RX_DESC_CTL1, self.buf_len as u32 & AR_BUF_LEN);
+            self.dma.write_desc(
+                slot,
+                RX_DESC_CTL1,
+                (self.buf_len as u32 & AR_BUF_LEN) | intr_req,
+            );
             for word in RX_STATUS0..=RX_STATUS8 {
                 self.dma.write_desc(slot, word, 0);
             }
@@ -512,6 +528,7 @@ mod tests {
                 entries,
                 buf_len,
                 timeout_us: 1_000,
+                interrupt: false,
             },
         )
         .expect("ring config should be valid")
@@ -530,6 +547,7 @@ mod tests {
                     entries,
                     buf_len,
                     timeout_us: 1_000,
+                    interrupt: false,
                 },
             )
             .unwrap_err();
@@ -546,6 +564,7 @@ mod tests {
                 entries: 4,
                 buf_len: 512,
                 timeout_us: 1_000,
+                interrupt: false,
             },
         )
         .unwrap_err();
@@ -570,6 +589,31 @@ mod tests {
         assert_eq!(mmio.rx_filter, SCAN_RX_FILTER);
         assert_eq!(mmio.cr, AR_CR_RXE);
         assert_eq!(mmio.diag_sw & (AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT), 0);
+    }
+
+    #[test]
+    fn interrupt_config_sets_rx_intr_req_in_every_descriptor() {
+        // `ath9k_hw_setuprxdesc` (`ar9002_mac.c:412-413`): `ds_ctl1 |= AR_RxIntrReq`
+        // (`mac.h:519`) when interrupt-on-RX is requested.
+        let irq_ring = RxRing::new(
+            MockDma::new(4, 512),
+            &RxConfig {
+                entries: 4,
+                buf_len: 512,
+                timeout_us: 1_000,
+                interrupt: true,
+            },
+        )
+        .expect("ring config should be valid");
+        for slot in 0..4 {
+            assert_eq!(
+                irq_ring.dma().desc_word(slot, RX_DESC_CTL1),
+                512 | AR_RX_INTR_REQ
+            );
+        }
+        // Default stays off (upstream `recv.c:59-61` passes flags = 0).
+        let polled = ring(4, 512);
+        assert_eq!(polled.dma().desc_word(0, RX_DESC_CTL1), 512);
     }
 
     #[test]

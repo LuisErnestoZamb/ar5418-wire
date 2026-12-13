@@ -82,14 +82,100 @@ pub const AR_RTC_FORCE_WAKE_EN: u32 = 0x0000_0001;
 /// `AR_RTC_FORCE_WAKE_ON_INT` (`reg.h:1406`).
 pub const AR_RTC_FORCE_WAKE_ON_INT: u32 = 0x0000_0002;
 
-/// `AR_INTR_SYNC_CAUSE` (`reg.h:1041`).
+/// `AR_IER` (`reg.h:54`).
+pub const AR_IER: u32 = 0x0024;
+/// `AR_IER_ENABLE` (`reg.h:55`).
+pub const AR_IER_ENABLE: u32 = 0x0000_0001;
+/// `AR_IER_DISABLE` (`reg.h:56`).
+pub const AR_IER_DISABLE: u32 = 0x0000_0000;
+
+/// `AR_ISR` (`reg.h:179`) — raw interrupt status; write-1-to-clear.
+pub const AR_ISR: u32 = 0x0080;
+/// `AR_ISR_RXOK` (`reg.h:180`).
+pub const AR_ISR_RXOK: u32 = 0x0000_0001;
+/// `AR_ISR_RXDESC` (`reg.h:181`).
+pub const AR_ISR_RXDESC: u32 = 0x0000_0002;
+/// `AR_ISR_RXERR` (`reg.h:184`).
+pub const AR_ISR_RXERR: u32 = 0x0000_0004;
+/// `AR_ISR_RXORN` (`reg.h:187`).
+pub const AR_ISR_RXORN: u32 = 0x0000_0020;
+/// `AR_ISR_TXOK` (`reg.h:188`).
+pub const AR_ISR_TXOK: u32 = 0x0000_0040;
+/// `AR_ISR_TXDESC` (`reg.h:189`).
+pub const AR_ISR_TXDESC: u32 = 0x0000_0080;
+/// `AR_ISR_TXERR` (`reg.h:190`).
+pub const AR_ISR_TXERR: u32 = 0x0000_0100;
+/// `AR_ISR_TXURN` (`reg.h:193`).
+pub const AR_ISR_TXURN: u32 = 0x0000_0800;
+/// `AR_ISR_BCNMISC` (`reg.h:203`, shares `AR_ISR_TIM` `reg.h:204`).
+pub const AR_ISR_BCNMISC: u32 = 0x0080_0000;
+/// `AR_ISR_MIB` (`reg.h:194`).
+pub const AR_ISR_MIB: u32 = 0x0000_1000;
+
+/// `AR_IMR` (`reg.h:266`) — interrupt mask; same bit layout as `AR_ISR`.
+pub const AR_IMR: u32 = 0x00A0;
+/// `AR_IMR_RXOK` (`reg.h:267`).
+pub const AR_IMR_RXOK: u32 = AR_ISR_RXOK;
+/// `AR_IMR_RXERR` (`reg.h:271`).
+pub const AR_IMR_RXERR: u32 = AR_ISR_RXERR;
+/// `AR_IMR_RXORN` (`reg.h:274`).
+pub const AR_IMR_RXORN: u32 = AR_ISR_RXORN;
+/// `AR_IMR_TXOK` (`reg.h:275`).
+pub const AR_IMR_TXOK: u32 = AR_ISR_TXOK;
+/// `AR_IMR_TXERR` (`reg.h:276`).
+pub const AR_IMR_TXERR: u32 = AR_ISR_TXERR;
+/// `AR_IMR_TXURN` (`reg.h:280`).
+pub const AR_IMR_TXURN: u32 = AR_ISR_TXURN;
+/// `AR_IMR_BCNMISC` (`reg.h:290`).
+pub const AR_IMR_BCNMISC: u32 = AR_ISR_BCNMISC;
+
+/// `AR_INTR_SYNC_CAUSE` (`reg.h:1041`, AR5416/non-9340 value).
 pub const AR_INTR_SYNC_CAUSE: u32 = 0x4028;
 /// `AR_INTR_SYNC_ENABLE` (`reg.h:1045`).
 pub const AR_INTR_SYNC_ENABLE: u32 = 0x402C;
-/// `AR_INTR_SYNC_LOCAL_TIMEOUT` (`reg.h:1063`).
-pub const AR_INTR_SYNC_LOCAL_TIMEOUT: u32 = 0x0000_2000;
+/// `AR_INTR_SYNC_MASK` (`reg.h:1093`).
+pub const AR_INTR_SYNC_MASK: u32 = 0x4034;
+/// `AR_INTR_ASYNC_CAUSE` (`reg.h:1098`).
+pub const AR_INTR_ASYNC_CAUSE: u32 = 0x4038;
+/// `AR_INTR_ASYNC_MASK` (`reg.h:1087`).
+pub const AR_INTR_ASYNC_MASK: u32 = 0x4030;
+/// `AR_INTR_ASYNC_ENABLE` (`reg.h:1108`).
+pub const AR_INTR_ASYNC_ENABLE: u32 = 0x403C;
+/// `AR_INTR_MAC_IRQ` (`reg.h:1034`).
+pub const AR_INTR_MAC_IRQ: u32 = 0x0000_0002;
+/// `AR_INTR_ASYNC_MASK_MCI` (`reg.h:1090`).
+pub const AR_INTR_ASYNC_MASK_MCI: u32 = 0x0000_0080;
+/// `AR_INTR_SPURIOUS` (`reg.h:1038`).
+pub const AR_INTR_SPURIOUS: u32 = 0xFFFF_FFFF;
+/// `AR_INTR_SYNC_HOST1_FATAL` (`reg.h:1055`).
+pub const AR_INTR_SYNC_HOST1_FATAL: u32 = 0x0000_0020;
+/// `AR_INTR_SYNC_HOST1_PERR` (`reg.h:1056`).
+pub const AR_INTR_SYNC_HOST1_PERR: u32 = 0x0000_0040;
+/// `AR_INTR_SYNC_RADM_CPL_EP` (`reg.h:1058`).
+pub const AR_INTR_SYNC_RADM_CPL_EP: u32 = 0x0000_0100;
+/// `AR_INTR_SYNC_RADM_CPL_DLLP_ABORT` (`reg.h:1059`).
+pub const AR_INTR_SYNC_RADM_CPL_DLLP_ABORT: u32 = 0x0000_0200;
+/// `AR_INTR_SYNC_RADM_CPL_TLP_ABORT` (`reg.h:1060`).
+pub const AR_INTR_SYNC_RADM_CPL_TLP_ABORT: u32 = 0x0000_0400;
+/// `AR_INTR_SYNC_RADM_CPL_ECRC_ERR` (`reg.h:1061`).
+pub const AR_INTR_SYNC_RADM_CPL_ECRC_ERR: u32 = 0x0000_0800;
 /// `AR_INTR_SYNC_RADM_CPL_TIMEOUT` (`reg.h:1062`).
 pub const AR_INTR_SYNC_RADM_CPL_TIMEOUT: u32 = 0x0000_1000;
+/// `AR_INTR_SYNC_LOCAL_TIMEOUT` (`reg.h:1063`).
+pub const AR_INTR_SYNC_LOCAL_TIMEOUT: u32 = 0x0000_2000;
+/// `AR_INTR_SYNC_MAC_SLEEP_ACCESS` (`reg.h:1071` line, value 0x00020000).
+pub const AR_INTR_SYNC_MAC_SLEEP_ACCESS: u32 = 0x0002_0000;
+/// `AR_INTR_SYNC_DEFAULT` (`reg.h:1071-1080`): the fatal/error sync causes
+/// enabled by default.
+pub const AR_INTR_SYNC_DEFAULT: u32 = AR_INTR_SYNC_HOST1_FATAL
+    | AR_INTR_SYNC_HOST1_PERR
+    | AR_INTR_SYNC_RADM_CPL_EP
+    | AR_INTR_SYNC_RADM_CPL_DLLP_ABORT
+    | AR_INTR_SYNC_RADM_CPL_TLP_ABORT
+    | AR_INTR_SYNC_RADM_CPL_ECRC_ERR
+    | AR_INTR_SYNC_RADM_CPL_TIMEOUT
+    | AR_INTR_SYNC_LOCAL_TIMEOUT
+    | AR_INTR_SYNC_MAC_SLEEP_ACCESS;
 
 /// `AR_STA_ID1` (`ath/reg.h:27` — shared MAC register, not ath9k/reg.h).
 pub const AR_STA_ID1: u32 = 0x8004;
@@ -260,8 +346,9 @@ pub const AR_MACMISC_MISC_OBS_BUS_MSB_S: u32 = 15;
 pub const AR_MACMISC_OBS_ENABLE: u32 = (AR_MACMISC_DMA_OBS_LINE_8 << AR_MACMISC_DMA_OBS_S)
     | (AR_MACMISC_MISC_OBS_BUS_1 << AR_MACMISC_MISC_OBS_BUS_MSB_S);
 
-/// `AR_RX_INTR_REQ` (`mac.h:519`) — request an interrupt for this descriptor.
-/// F2 polls, so the ring leaves it clear.
+/// `AR_RxIntrReq` (`mac.h:519`) — request an interrupt for this descriptor,
+/// bit 13 of `ds_ctl1` (`ath9k_hw_setuprxdesc`, `ar9002_mac.c:412-413`).
+/// Set by `RxConfig::interrupt`; clear by default (polled RX).
 pub const AR_RX_INTR_REQ: u32 = 0x0000_2000;
 
 /// `AR_DMADBG_7` (`reg.h:366`) — DMA debug register 7. While the MAC is

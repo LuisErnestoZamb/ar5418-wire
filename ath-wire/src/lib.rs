@@ -140,6 +140,7 @@ pub mod channel;
 pub mod eeprom;
 pub mod error;
 pub mod frame;
+pub mod intr;
 pub mod pci;
 pub mod phy;
 pub mod phy_initvals;
@@ -165,6 +166,9 @@ pub use eeprom::{EepromBaseHeader, EepromInfo, ModalCal};
 pub use error::Error;
 pub use frame::{
     FrameBuildError, ProbeRequest, ProbeResponse, ProbeResponseSink, dispatch_probe_response,
+};
+pub use intr::{
+    DEFAULT_IMR, ack, enable_interrupts, init_interrupt_masks, intrpend, kill_interrupts,
 };
 pub use pci::{PciId, is_target, mem_bar_address};
 pub use phy::{Phy, PhyConfig, PhyMode};

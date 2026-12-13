@@ -1,0 +1,210 @@
+//! Interrupt pending/mask/enable/ack logic for the AR5416 MAC.
+//!
+//! The ISR itself lives in the kernel (`#![forbid(unsafe_code)]` here); this
+//! module is the register-level logic the ISR needs, ported from Linux v6.6:
+//!
+//! - pending check: `ath9k_hw_intrpend` (`mac.c:758-779`)
+//! - kill: `ath9k_hw_kill_interrupts` (`mac.c:781-796`)
+//! - enable: `__ath9k_hw_enable_interrupts` (`mac.c:809-836`, MSI path
+//!   skipped — the AR5418 PCI card here does not use MSI)
+//! - mask init: `ath9k_hw_init_interrupt_masks` (`hw.c:930-1003`, AR5416 is
+//!   not `AR_SREV_9300_20_OR_LATER`, so the LP path applies and the 9300+
+//!   priority registers are skipped)
+//! - ack: `REG_WRITE(ah, AR_ISR, ~0)` (`hw.c:1721`)
+//!
+//! All register addresses are the non-9340 values (`reg.h:1041-1108`); the
+//! AR5416 is never `AR_SREV_9340`.
+
+use crate::platform::Mmio;
+use crate::regs::{
+    AR_IER, AR_IER_DISABLE, AR_IER_ENABLE, AR_IMR, AR_IMR_BCNMISC, AR_IMR_RXERR, AR_IMR_RXOK,
+    AR_IMR_RXORN, AR_IMR_TXERR, AR_IMR_TXOK, AR_IMR_TXURN, AR_INTR_ASYNC_CAUSE,
+    AR_INTR_ASYNC_ENABLE, AR_INTR_ASYNC_MASK, AR_INTR_ASYNC_MASK_MCI, AR_INTR_MAC_IRQ,
+    AR_INTR_SPURIOUS, AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_DEFAULT, AR_INTR_SYNC_ENABLE,
+    AR_INTR_SYNC_MASK, AR_ISR,
+};
+
+/// The default interrupt mask for the AR5416 without mitigation
+/// (`ath9k_hw_init_interrupt_masks`, `hw.c:935-963`): errors + beacon-misc on
+/// both directions, `AR_IMR_RXOK` (the non-9300 LP path, no
+/// `rx_intr_mitigation`) and `AR_IMR_TXOK` (no `tx_intr_mitigation`).
+pub const DEFAULT_IMR: u32 = AR_IMR_TXERR
+    | AR_IMR_TXURN
+    | AR_IMR_RXERR
+    | AR_IMR_RXORN
+    | AR_IMR_BCNMISC
+    | AR_IMR_RXOK
+    | AR_IMR_TXOK;
+
+/// `ath9k_hw_intrpend` (`mac.c:758-779`): true when the async cause has
+/// `AR_INTR_MAC_IRQ` (or MCI) or the sync cause has any
+/// [`AR_INTR_SYNC_DEFAULT`] bit, excluding the spurious all-ones read.
+pub fn intrpend<M: Mmio>(mmio: &mut M) -> bool {
+    let async_cause = mmio.read32(AR_INTR_ASYNC_CAUSE);
+    if ((async_cause & (AR_INTR_MAC_IRQ | AR_INTR_ASYNC_MASK_MCI)) != 0)
+        && async_cause != AR_INTR_SPURIOUS
+    {
+        return true;
+    }
+    let sync_cause = mmio.read32(AR_INTR_SYNC_CAUSE);
+    (sync_cause & AR_INTR_SYNC_DEFAULT) != 0 && sync_cause != AR_INTR_SPURIOUS
+}
+
+/// `ath9k_hw_kill_interrupts` (`mac.c:781-796`): disable the interrupt
+/// enable register and zero the async/sync enables, with the read-backs
+/// upstream performs.
+pub fn kill_interrupts<M: Mmio>(mmio: &mut M) {
+    mmio.write32(AR_IER, AR_IER_DISABLE);
+    let _ = mmio.read32(AR_IER);
+    // AR5416 is not AR_SREV_9100 (`reg.h:778` = 0x14; the AR5416 is 0xC/0xD,
+    // `reg.h:773-774`), so the async/sync enables exist.
+    mmio.write32(AR_INTR_ASYNC_ENABLE, 0);
+    let _ = mmio.read32(AR_INTR_ASYNC_ENABLE);
+    mmio.write32(AR_INTR_SYNC_ENABLE, 0);
+    let _ = mmio.read32(AR_INTR_SYNC_ENABLE);
+}
+
+/// `__ath9k_hw_enable_interrupts` (`mac.c:809-836`, MSI path skipped):
+/// enable `AR_IER`, route `AR_INTR_MAC_IRQ` (plus MCI when asked) on the
+/// async line, and enable/mask the fatal sync causes.
+pub fn enable_interrupts<M: Mmio>(mmio: &mut M, mci: bool) {
+    let mut async_mask = AR_INTR_MAC_IRQ;
+    if mci {
+        async_mask |= AR_INTR_ASYNC_MASK_MCI;
+    }
+    mmio.write32(AR_IER, AR_IER_ENABLE);
+    mmio.write32(AR_INTR_ASYNC_ENABLE, async_mask);
+    mmio.write32(AR_INTR_ASYNC_MASK, async_mask);
+    mmio.write32(AR_INTR_SYNC_ENABLE, AR_INTR_SYNC_DEFAULT);
+    mmio.write32(AR_INTR_SYNC_MASK, AR_INTR_SYNC_DEFAULT);
+}
+
+/// `ath9k_hw_init_interrupt_masks` (`hw.c:930-1003`, non-9300 path, no MSI):
+/// program `AR_IMR`, clear any latched sync cause, enable the fatal sync
+/// causes and leave the sync mask at 0 (matching upstream).
+pub fn init_interrupt_masks<M: Mmio>(mmio: &mut M, imr: u32) {
+    mmio.write32(AR_IMR, imr);
+    mmio.write32(AR_INTR_SYNC_CAUSE, AR_INTR_SPURIOUS);
+    mmio.write32(AR_INTR_SYNC_ENABLE, AR_INTR_SYNC_DEFAULT);
+    mmio.write32(AR_INTR_SYNC_MASK, 0);
+}
+
+/// Ack all pending interrupts: `REG_WRITE(ah, AR_ISR, ~0)` (`hw.c:1721`).
+pub fn ack<M: Mmio>(mmio: &mut M) {
+    mmio.write32(AR_ISR, !0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::MockMmio;
+
+    #[test]
+    fn default_imr_matches_the_ar5416_non9300_path() {
+        // hw.c:935-963: errors + BCNMISC + RXOK (LP) + TXOK, no mitigation.
+        assert_eq!(
+            DEFAULT_IMR,
+            AR_IMR_TXERR
+                | AR_IMR_TXURN
+                | AR_IMR_RXERR
+                | AR_IMR_RXORN
+                | AR_IMR_BCNMISC
+                | AR_IMR_RXOK
+                | AR_IMR_TXOK
+        );
+        assert_eq!(DEFAULT_IMR & AR_IMR_RXOK, AR_IMR_RXOK);
+        assert_eq!(DEFAULT_IMR & AR_IMR_TXOK, AR_IMR_TXOK);
+    }
+
+    #[test]
+    fn intrpend_reads_both_cause_registers() {
+        let mut mmio = MockMmio::default();
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, 0);
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, 0);
+        assert!(!intrpend(&mut mmio));
+
+        // Async MAC IRQ pending.
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_MAC_IRQ);
+        assert!(intrpend(&mut mmio));
+
+        // Spurious all-ones async read is not a real interrupt.
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_SPURIOUS);
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, 0);
+        assert!(!intrpend(&mut mmio));
+
+        // Sync fatal cause pending.
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, 0);
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_DEFAULT & 0x20);
+        assert!(intrpend(&mut mmio));
+
+        // Sync cause with only a non-default bit is not pending.
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, 0x1); // AR_INTR_SYNC_RTC_IRQ
+        assert!(!intrpend(&mut mmio));
+
+        // Spurious sync read.
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, AR_INTR_SPURIOUS);
+        assert!(!intrpend(&mut mmio));
+    }
+
+    #[test]
+    fn kill_interrupts_disables_ier_and_zeroes_the_enables() {
+        let mut mmio = MockMmio::default();
+        kill_interrupts(&mut mmio);
+        let writes = mmio.writes();
+        assert!(writes.contains(&(AR_IER, AR_IER_DISABLE)));
+        assert!(writes.contains(&(AR_INTR_ASYNC_ENABLE, 0)));
+        assert!(writes.contains(&(AR_INTR_SYNC_ENABLE, 0)));
+        // The read-backs upstream performs (`mac.c:784,787,790`).
+        assert!(mmio.read_log.contains(&AR_IER));
+        assert!(mmio.read_log.contains(&AR_INTR_ASYNC_ENABLE));
+        assert!(mmio.read_log.contains(&AR_INTR_SYNC_ENABLE));
+    }
+
+    #[test]
+    fn enable_interrupts_programs_ier_async_and_sync() {
+        let mut mmio = MockMmio::default();
+        enable_interrupts(&mut mmio, false);
+        let writes = mmio.writes();
+        assert!(writes.contains(&(AR_IER, AR_IER_ENABLE)));
+        assert!(writes.contains(&(AR_INTR_ASYNC_ENABLE, AR_INTR_MAC_IRQ)));
+        assert!(writes.contains(&(AR_INTR_ASYNC_MASK, AR_INTR_MAC_IRQ)));
+        assert!(writes.contains(&(AR_INTR_SYNC_ENABLE, AR_INTR_SYNC_DEFAULT)));
+        assert!(writes.contains(&(AR_INTR_SYNC_MASK, AR_INTR_SYNC_DEFAULT)));
+    }
+
+    #[test]
+    fn enable_interrupts_with_mci_adds_the_mci_bit() {
+        let mut mmio = MockMmio::default();
+        enable_interrupts(&mut mmio, true);
+        assert!(mmio.writes().contains(&(
+            AR_INTR_ASYNC_ENABLE,
+            AR_INTR_MAC_IRQ | AR_INTR_ASYNC_MASK_MCI
+        )));
+    }
+
+    #[test]
+    fn init_masks_writes_imr_clears_sync_cause_and_enables_fatals() {
+        let mut mmio = MockMmio::default();
+        init_interrupt_masks(&mut mmio, DEFAULT_IMR);
+        let writes = mmio.writes();
+        assert!(writes.contains(&(AR_IMR, DEFAULT_IMR)));
+        // hw.c:988: REG_WRITE(ah, AR_INTR_SYNC_CAUSE(ah), 0xFFFFFFFF)
+        assert!(writes.contains(&(AR_INTR_SYNC_CAUSE, AR_INTR_SPURIOUS)));
+        assert!(writes.contains(&(AR_INTR_SYNC_ENABLE, AR_INTR_SYNC_DEFAULT)));
+        assert!(writes.contains(&(AR_INTR_SYNC_MASK, 0)));
+    }
+
+    #[test]
+    fn ack_writes_all_ones_to_ar_isr() {
+        let mut mmio = MockMmio::default();
+        ack(&mut mmio);
+        assert!(mmio.writes().contains(&(AR_ISR, !0)));
+    }
+
+    #[test]
+    fn sync_default_covers_the_fatal_bits_only() {
+        // reg.h:1071-1080
+        assert_eq!(AR_INTR_SYNC_DEFAULT, 0x0002_3F60);
+        assert_eq!(AR_INTR_SYNC_DEFAULT & 0x1, 0); // RTC_IRQ not included
+    }
+}

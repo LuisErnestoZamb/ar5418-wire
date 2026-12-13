@@ -222,10 +222,16 @@ restore_chainmask`, with the board-value steps skipped when no
   getnf(...), limits))` (`calib.c:72-89`); `NfLimits.cal[]` is the per-chain
   EEPROM override hook (`calib.c:60-70`). No hardware reading has validated
   the numbers yet — that is the F2 hardware issue.
-- **IRQ path**: `intr.rs` provides the mask/classify/enable/ack logic and
-  `RxConfig::interrupt` sets `AR_RxIntrReq` in `ds_ctl1` (`mac.h:519`), but
-  the ISR itself lives in the kernel (`#![forbid(unsafe_code)]` here);
-  until then F2 polls `RxRing::next()`.
+- **IRQ path**: `intr.rs` provides the register-level logic —
+  `intrpend` (`ath9k_hw_intrpend`, `mac.c:758-779`), `kill_interrupts`
+  (`mac.c:781-796`), `enable_interrupts` (`__ath9k_hw_enable_interrupts`,
+  `mac.c:809-836`, MSI skipped), `init_interrupt_masks`
+  (`ath9k_hw_init_interrupt_masks`, `hw.c:930-1003`, non-9300 LP path →
+  [`DEFAULT_IMR`]) and `ack` (`REG_WRITE(AR_ISR, ~0)`, `hw.c:1721`) — and
+  `RxConfig::interrupt` sets `AR_RxIntrReq` in `ds_ctl1` (`mac.h:519`,
+  `ar9002_mac.c:412-413`). The ISR itself lives in the kernel
+  (`#![forbid(unsafe_code)]` here; issue #10 keeps the kernel-side
+  wiring open); until then F2 polls `RxRing::next()`.
 - **Buffer size**: 1926 bytes (`IEEE80211_MAX_MPDU_LEN / 2`); the AR5416 has
   `ATH9K_HW_CAP_4KB_SPLITTRANS` (`hw.c:2600-2603`), so neither the buffers
   nor the descriptors need 4 KiB alignment.
@@ -257,7 +263,7 @@ restore_chainmask`, with the board-value steps skipped when no
 
 ## Verification status
 
-Host: `cargo test` (162 tests), `fmt --check`, `clippy -D warnings`,
+Host: `cargo test` (171 tests), `fmt --check`, `clippy -D warnings`,
 `cargo check --target x86_64-unknown-none`. Hardware: **pending** — QEMU does
 not emulate AR5418; F1 acceptance is the log line on the MacBook2,1 and F2
 acceptance is a non-zero beacon/scan counter on real hardware.

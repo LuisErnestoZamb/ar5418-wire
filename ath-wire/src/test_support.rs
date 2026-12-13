@@ -12,9 +12,10 @@ use crate::platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
 use crate::regs::{
     AR_CR, AR_CR_RXD, AR_CR_RXE, AR_DIAG_SW, AR_DMADBG_7, AR_EEPROM_DEF_START, AR_EEPROM_MAGIC,
     AR_EEPROM_MAX, AR_EEPROM_OFFSET, AR_EEPROM_S, AR_EEPROM_STATUS_DATA,
-    AR_EEPROM_STATUS_DATA_ABSENT_ACCESS, AR_EEPROM_STATUS_DATA_BUSY, AR_INTR_SYNC_CAUSE,
-    AR_OBS_BUS_1, AR_PHY_AGC_CONTROL_CAL, AR_PHY_CHIP_ID, AR_PHY_ERR, AR_RC, AR_RTC_RC,
-    AR_RTC_RESET, AR_RTC_STATUS, AR_RX_DONE, AR_RX_FILTER, AR_RX_FRAME_OK, AR_RX_RATE_S,
+    AR_EEPROM_STATUS_DATA_ABSENT_ACCESS, AR_EEPROM_STATUS_DATA_BUSY, AR_INTR_ASYNC_CAUSE,
+    AR_INTR_ASYNC_ENABLE, AR_INTR_ASYNC_MASK, AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_ENABLE,
+    AR_INTR_SYNC_MASK, AR_OBS_BUS_1, AR_PHY_AGC_CONTROL_CAL, AR_PHY_CHIP_ID, AR_PHY_ERR, AR_RC,
+    AR_RTC_RC, AR_RTC_RESET, AR_RTC_STATUS, AR_RX_DONE, AR_RX_FILTER, AR_RX_FRAME_OK, AR_RX_RATE_S,
     AR_RX_RSSI_COMBINED_S, AR_RXCFG, AR_RXDP, AR_SREV, AR_STA_ID1, AR9002_PHY_AGC_CONTROL,
     RX_STATUS0, RX_STATUS1, RX_STATUS2, RX_STATUS4, RX_STATUS8,
 };
@@ -183,7 +184,12 @@ impl Mmio for MockMmio {
                 }
             }
             AR_RTC_RC => self.rtc_rc,
-            AR_INTR_SYNC_CAUSE => 0,
+            AR_INTR_SYNC_CAUSE => self.regs.get(&AR_INTR_SYNC_CAUSE).copied().unwrap_or(0),
+            // The interrupt cause/enable/mask registers (0x402c-0x403c) sit
+            // inside the EEPROM window's numeric range on paper; they are
+            // real MMIO registers, so they must not fall into the EEPROM arm.
+            AR_INTR_SYNC_ENABLE | AR_INTR_SYNC_MASK | AR_INTR_ASYNC_CAUSE | AR_INTR_ASYNC_MASK
+            | AR_INTR_ASYNC_ENABLE => self.regs.get(&offset).copied().unwrap_or(0),
             AR_STA_ID1 => 0,
             AR_RC => 0,
             AR_RXDP => self.rxdp,

@@ -1510,6 +1510,7 @@ mod tests {
                 entries: 4,
                 buf_len: 512,
                 timeout_us: 1_000,
+                interrupt: false,
             },
         )
         .unwrap();
