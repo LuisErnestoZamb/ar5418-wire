@@ -76,6 +76,12 @@ impl PciConfig for MockPci {
             self.command = value;
         }
     }
+
+    fn write_u32(&mut self, offset: u8, value: u32) {
+        if offset == 0x04 {
+            self.command = value as u16;
+        }
+    }
 }
 
 /// MMIO mock: SREV, RTC reset state, MAC RX registers and a synthetic EEPROM

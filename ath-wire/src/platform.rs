@@ -37,6 +37,7 @@ pub trait PciConfig {
     fn read_u16(&mut self, offset: u8) -> u16;
     fn read_u32(&mut self, offset: u8) -> u32;
     fn write_u16(&mut self, offset: u8, value: u16);
+    fn write_u32(&mut self, offset: u8, value: u32);
 }
 
 /// Direction of a DMA ownership hand-off.
