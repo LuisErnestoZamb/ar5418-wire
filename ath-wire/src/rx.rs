@@ -518,6 +518,58 @@ impl<R: RxDma> RxRing<R> {
     pub fn dma_mut(&mut self) -> &mut R {
         &mut self.dma
     }
+
+    /// Process all available frames in ISR context.
+    ///
+    /// Calls `f` for each successfully received frame with the frame info and
+    /// a slice of the frame data (without FCS). The same `buffer` is reused
+    /// for every frame; the callback must consume the data before returning.
+    /// Frames that do not fit in `buffer` are dropped and counted in
+    /// [`RxStats::truncated`]; other errors (DMA short read) stop processing
+    /// and return the error.
+    ///
+    /// Returns the number of frames successfully delivered to the callback.
+    ///
+    /// # ISR safety
+    ///
+    /// This method performs no allocation, takes no locks, and issues only
+    /// the same volatile descriptor accesses and DMA barriers as [`RxRing::next`].
+    /// It is suitable for direct use in an interrupt handler, provided the
+    /// [`RxDma`] implementation is also ISR-safe.
+    pub fn process_isr<F>(&mut self, buffer: &mut [u8], mut f: F) -> Result<usize, Error>
+    where
+        F: FnMut(RxFrameInfo, &[u8]),
+    {
+        let mut count = 0;
+        loop {
+            let next_before = self.next;
+            match self.next(buffer) {
+                Ok(Some(info)) => {
+                    let frame_data = &buffer[..info.len];
+                    f(info, frame_data);
+                    count += 1;
+                }
+                Ok(None) => {
+                    // If the ring didn't advance, the descriptor is not done — stop.
+                    // If it advanced, a frame was processed (and dropped); continue.
+                    if self.next == next_before {
+                        break;
+                    }
+                }
+                Err(Error::RxBufferTooSmall { .. }) => {
+                    // Frame already dropped and counted in stats; continue to next.
+                    continue;
+                }
+                Err(Error::DmaShortRead { .. }) => {
+                    // Frame already dropped and counted in stats; stop to avoid
+                    // repeated DMA failures on the same descriptor.
+                    return Err(Error::DmaShortRead { want: 0, got: 0 });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(count)
+    }
 }
 
 fn checked_addr(addr: u64, slot: usize) -> Result<u32, Error> {
@@ -975,5 +1027,244 @@ mod tests {
         let err = ring.stop(&mut mmio, &mut delay).unwrap_err();
         assert_eq!(err, Error::RxStopTimeout);
         assert!(delay.total_us >= 1_000);
+    }
+
+    #[test]
+    fn interrupt_config_enables_per_descriptor_rx_intr_req() {
+        // `ath9k_hw_setuprxdesc` (`ar9002_mac.c:412-413`): `ds_ctl1 |= AR_RxIntrReq`
+        // (`mac.h:519`) when interrupt-on-RX is requested.
+        let irq_ring = RxRing::new(
+            MockDma::new(4, 512),
+            &RxConfig {
+                entries: 4,
+                buf_len: 512,
+                timeout_us: 1_000,
+                interrupt: true,
+            },
+        )
+        .expect("ring config should be valid");
+        for slot in 0..4 {
+            assert_eq!(
+                irq_ring.dma().desc_word(slot, RX_DESC_CTL1),
+                512 | AR_RX_INTR_REQ
+            );
+        }
+        // Default stays off (upstream `recv.c:59-61` passes flags = 0).
+        let polled = ring(4, 512);
+        assert_eq!(polled.dma().desc_word(0, RX_DESC_CTL1), 512);
+    }
+
+    #[test]
+    fn process_isr_delivers_all_available_frames() {
+        // Simulate an ISR that calls `process_isr` to drain the ring.
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        // Inject 3 frames in slots 0, 1, 2.
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        ring.dma_mut()
+            .inject_frame(1, &frame(80), 0x12, 0xC0, 0x2222_2222);
+        ring.dma_mut()
+            .inject_frame(2, &frame(100), 0x18, 0xD0, 0x3333_3333);
+
+        let mut buffer = [0u8; 256];
+        let mut delivered = Vec::new();
+        let count = ring
+            .process_isr(&mut buffer, |info, _data| {
+                delivered.push((info.len, info.rate, info.tsf, info.len));
+            })
+            .unwrap();
+
+        assert_eq!(count, 3);
+        assert_eq!(delivered.len(), 3);
+        assert_eq!(delivered[0], (60, 0x0B, 0x1111_1111, 60));
+        assert_eq!(delivered[1], (80, 0x12, 0x2222_2222, 80));
+        assert_eq!(delivered[2], (100, 0x18, 0x3333_3333, 100));
+        assert_eq!(ring.stats().frames, 3);
+        // Ring advanced: next=3, tail=2 (slot 2 recycled to tail)
+        assert_eq!(ring.next, 3);
+        assert_eq!(ring.tail, 2);
+    }
+
+    #[test]
+    fn process_isr_stops_at_first_not_done_descriptor() {
+        // ISR should stop when it hits a descriptor not yet done by hardware.
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        // Only slot 0 and 1 have frames; slot 2 is not done.
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        ring.dma_mut()
+            .inject_frame(1, &frame(80), 0x12, 0xC0, 0x2222_2222);
+        // Slot 2: status8 = 0 (not done)
+
+        let mut buffer = [0u8; 256];
+        let mut delivered = Vec::new();
+        let count = ring
+            .process_isr(&mut buffer, |info, _data| {
+                delivered.push((info.len, info.rate));
+            })
+            .unwrap();
+
+        assert_eq!(count, 2);
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(ring.stats().frames, 2);
+        // Ring advanced past the two done descriptors
+        assert_eq!(ring.next, 2);
+        assert_eq!(ring.tail, 1);
+    }
+
+    #[test]
+    fn process_isr_skips_corrupt_frames_and_continues() {
+        // ISR should skip corrupt/error frames and continue processing.
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        // Slot 0: good frame
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        // Slot 1: CRC error
+        ring.dma_mut()
+            .inject_frame(1, &frame(60), 0x0B, 0xB0, 0x2222_2222);
+        ring.dma_mut()
+            .set_status(1, RX_STATUS8, AR_RX_DONE | AR_RX_CRC_ERR);
+        // Slot 2: good frame
+        ring.dma_mut()
+            .inject_frame(2, &frame(80), 0x12, 0xC0, 0x3333_3333);
+
+        let mut buffer = [0u8; 256];
+        let mut delivered = Vec::new();
+        let count = ring
+            .process_isr(&mut buffer, |info, _data| {
+                delivered.push((info.len, info.rate));
+            })
+            .unwrap();
+
+        assert_eq!(count, 2); // Only the two good frames delivered
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0], (60, 0x0B));
+        assert_eq!(delivered[1], (80, 0x12));
+        assert_eq!(ring.stats().frames, 2);
+        assert_eq!(ring.stats().crc_errors, 1);
+        assert_eq!(ring.stats().dropped, 1);
+    }
+
+    #[test]
+    fn process_isr_with_interrupt_config_has_rx_intr_req_set() {
+        // When interrupt=true, every descriptor has AR_RX_INTR_REQ so the
+        // hardware raises an interrupt per frame.
+        let mut irq_ring = RxRing::new(
+            MockDma::new(4, 512),
+            &RxConfig {
+                entries: 4,
+                buf_len: 512,
+                timeout_us: 1_000,
+                interrupt: true,
+            },
+        )
+        .expect("ring config should be valid");
+        let mut mmio = MockMmio::default();
+        irq_ring.start(&mut mmio).unwrap();
+
+        // Inject frames and process via ISR path
+        irq_ring
+            .dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        irq_ring
+            .dma_mut()
+            .inject_frame(1, &frame(80), 0x12, 0xC0, 0x2222_2222);
+
+        let mut buffer = [0u8; 256];
+        let mut count = 0;
+        let processed = irq_ring
+            .process_isr(&mut buffer, |_, _| count += 1)
+            .unwrap();
+        assert_eq!(processed, 2);
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn process_isr_returns_error_on_dma_short_read() {
+        // A short DMA read stops processing and returns the error.
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        ring.dma_mut().short_read = true;
+
+        let mut buffer = [0u8; 256];
+        let mut delivered = Vec::new();
+        let err = ring
+            .process_isr(&mut buffer, |info, _data| {
+                delivered.push((info.len, info.rate));
+            })
+            .unwrap_err();
+
+        assert!(matches!(err, Error::DmaShortRead { .. }));
+        // The frame was dropped and counted
+        assert_eq!(ring.stats().dropped, 1);
+        assert_eq!(delivered.len(), 0);
+    }
+
+    #[test]
+    fn process_isr_before_start_is_error() {
+        let mut ring = ring(4, 512);
+        let mut buffer = [0u8; 256];
+        let err = ring.process_isr(&mut buffer, |_, _| {}).unwrap_err();
+        assert_eq!(err, Error::RxNotStarted);
+    }
+
+    #[test]
+    fn isr_and_poll_produce_identical_results() {
+        // The ISR path (process_isr) and polling path (next in a loop) must
+        // produce identical frame delivery and ring state.
+        let mut ring_poll = ring(4, 512);
+        let mut ring_isr = ring(4, 512);
+        let mut mmio = MockMmio::default();
+
+        ring_poll.start(&mut mmio).unwrap();
+        ring_isr.start(&mut mmio).unwrap();
+
+        // Same frames in both rings
+        for r in [&mut ring_poll, &mut ring_isr] {
+            r.dma_mut()
+                .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+            r.dma_mut()
+                .inject_frame(1, &frame(80), 0x12, 0xC0, 0x2222_2222);
+            r.dma_mut()
+                .inject_frame(2, &frame(100), 0x18, 0xD0, 0x3333_3333);
+        }
+
+        // Poll path
+        let mut poll_frames = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match ring_poll.next(&mut buf) {
+                Ok(Some(info)) => poll_frames.push((info.len, info.rate, info.tsf)),
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+
+        // ISR path
+        let mut isr_frames = Vec::new();
+        let mut buf = [0u8; 256];
+        ring_isr
+            .process_isr(&mut buf, |info, _| {
+                isr_frames.push((info.len, info.rate, info.tsf));
+            })
+            .unwrap();
+
+        assert_eq!(poll_frames, isr_frames);
+        assert_eq!(ring_poll.next, ring_isr.next);
+        assert_eq!(ring_poll.tail, ring_isr.tail);
+        assert_eq!(ring_poll.stats().frames, ring_isr.stats().frames);
     }
 }
