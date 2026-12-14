@@ -155,6 +155,7 @@ pub mod scan;
 pub mod sta;
 pub mod tx;
 pub mod wlan;
+pub mod wpa;
 
 pub use ani::{
     ATH_DEFAULT_NOISE_FLOOR, ATH9K_NF_CAL_NOISE_THRESH, AniCmd, AniConfig, AniDefault,
@@ -184,3 +185,4 @@ pub use scan::{BssEntry, MAX_BSS, ScanCache, ScanUpdate};
 pub use sta::{STA_ID1_HIGH_STA, program_station_mac};
 pub use tx::{TxConfig, TxDma, TxError, TxRing, TxStats, TxStatus};
 pub use wlan::{BeaconInfo, FrameError, RsnInfo, Ssid};
+pub use wpa::{CcmpKeys, CcmpPn, PMK_LEN, PTK_LEN, WpaError, compute_pmk, compute_ptk};
