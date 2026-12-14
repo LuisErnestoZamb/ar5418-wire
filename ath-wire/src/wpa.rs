@@ -2,7 +2,7 @@
 //!
 //! This module implements the cryptographic primitives for WPA2-PSK without
 //! any hardware interaction. The MMIO glue for installing keys (AR_KEYTABLE,
-//! AR_KEYSIZE, AR_RTC_KEY) is a later phase (issue #6 block 3) and lives
+//! AR_KEYSIZE, AR_RTC_KEY) is a later phase (issue #6 blocks 4-5) and lives
 //! in the kernel.
 //!
 //! # Primitives
@@ -271,7 +271,7 @@ fn validate_ssid(ssid: &[u8]) -> Result<(), WpaError> {
 }
 
 /// Validate MAC: not all zeros, not multicast (LSB of first byte = 0).
-fn validate_mac(mac: &[u8; 6]) -> Result<(), WpaError> {
+pub fn validate_mac(mac: &[u8; 6]) -> Result<(), WpaError> {
     if mac.iter().all(|&b| b == 0) || (mac[0] & 0x01) != 0 {
         return Err(WpaError::InvalidMac);
     }
@@ -279,7 +279,7 @@ fn validate_mac(mac: &[u8; 6]) -> Result<(), WpaError> {
 }
 
 /// Validate nonce: not all zeros.
-fn validate_nonce(nonce: &[u8; 32]) -> Result<(), WpaError> {
+pub fn validate_nonce(nonce: &[u8; 32]) -> Result<(), WpaError> {
     if nonce.iter().all(|&b| b == 0) {
         return Err(WpaError::InvalidNonce);
     }
@@ -336,7 +336,7 @@ impl CcmpPn {
 /// - KEK (Key Encryption Key): 16 bytes (PTK[16..32])
 /// - TK (Temporal Key): 16 bytes (PTK[32..48]) — used for CCMP AES key
 /// - Remaining 16 bytes reserved for future use (e.g., BIP keys).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CcmpKeys {
     pub kck: [u8; 16],
     pub kek: [u8; 16],

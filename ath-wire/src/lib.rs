@@ -124,10 +124,16 @@
 //! unmodified ADDAC table is selected by the `AR_SREV` hardware revision
 //! (`AR_SREV_5416_22_OR_LATER`), not by the EEPROM version.
 //!
-//! TX (F3) is implemented in [`crate::tx`] and host-tested; association (F4),
-//! WPA2 (F5) and the `net::Nic` bridge (F6) are not implemented. QEMU does
-//! not emulate this chip, so acceptance is the [`DeviceInfo`] log line and the
-//! RX/scan counters from the real MacBook2,1.
+//! TX (F3) is implemented in [`crate::tx`] and host-tested; association (F4)
+//! is not. F5 is implemented and host-tested on its host-testable half:
+//! WPA2-PSK key derivation ([`wpa`]: PMK = PBKDF2-HMAC-SHA1, PTK = PRF-512)
+//! and the supplicant 4-Way Handshake ([`eapol`], with [`keywrap`] for M3's
+//! AES-Key-Wrapped key data). Installing keys in the AR5416 key table and the
+//! CCMP offload decision are the remaining F5 blocks, and the acceptance
+//! criterion (encrypted DHCP/ping/TCP over the association) stays
+//! hardware-gated. QEMU does not emulate this chip, so the [`DeviceInfo`]
+//! log line and the RX/scan counters from the real MacBook2,1 remain the
+//! observable acceptance for the hardware phases.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -139,10 +145,12 @@ mod test_support;
 
 pub mod ani;
 pub mod channel;
+pub mod eapol;
 pub mod eeprom;
 pub mod error;
 pub mod frame;
 pub mod intr;
+pub mod keywrap;
 pub mod pci;
 pub mod phy;
 pub mod phy_initvals;
@@ -166,6 +174,11 @@ pub use ani::{
     set_delta_slope, spur_mitigate, start_nfcal,
 };
 pub use channel::{Band, Bands, CHANNELS_2GHZ, CHANNELS_5GHZ, Channel};
+pub use eapol::{
+    EapolKeyError, EapolKeyFrame, GtkKde, HandshakeError, HandshakeStep, InstalledKeys,
+    KeyInformation, Supplicant, SupplicantState, TxFrame, eapol_key_mic, encode_signed,
+    parse_gtk_kde, verify_mic,
+};
 pub use eeprom::{EepromBaseHeader, EepromInfo, ModalCal};
 pub use error::Error;
 pub use frame::{
@@ -174,6 +187,7 @@ pub use frame::{
 pub use intr::{
     DEFAULT_IMR, ack, enable_interrupts, init_interrupt_masks, intrpend, kill_interrupts,
 };
+pub use keywrap::{KeyWrapError, MAX_KEY_DATA_LEN, unwrap as key_unwrap, wrap as key_wrap};
 pub use pci::{PciId, is_target, mem_bar_address};
 pub use phy::{Phy, PhyConfig, PhyMode};
 pub use platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
