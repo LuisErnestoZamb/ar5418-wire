@@ -10,7 +10,8 @@
 //! - mask init: `ath9k_hw_init_interrupt_masks` (`hw.c:930-1003`, AR5416 is
 //!   not `AR_SREV_9300_20_OR_LATER`, so the LP path applies and the 9300+
 //!   priority registers are skipped)
-//! - ack: `REG_WRITE(ah, AR_ISR, ~0)` (`hw.c:1721`)
+//! - ack: `REG_WRITE(ah, AR_ISR, ~0)` (`hw.c:1721`) via [`ack`] (reset
+//!   context only) and the masked [`ack_mask`] the ISR handler uses
 //!
 //! All register addresses are the non-9340 values (`reg.h:1041-1108`); the
 //! AR5416 is never `AR_SREV_9340`.
@@ -24,8 +25,8 @@
 
 use crate::platform::Mmio;
 use crate::regs::{
-    AR_IER, AR_IER_DISABLE, AR_IER_ENABLE, AR_IMR, AR_IMR_BCNMISC, AR_IMR_RXERR, AR_IMR_RXOK,
-    AR_IMR_RXORN, AR_IMR_TXERR, AR_IMR_TXOK, AR_IMR_TXURN, AR_INTR_ASYNC_CAUSE,
+    AR_IER, AR_IER_DISABLE, AR_IER_ENABLE, AR_IMR, AR_IMR_BCNMISC, AR_IMR_RXDESC, AR_IMR_RXERR,
+    AR_IMR_RXOK, AR_IMR_RXORN, AR_IMR_TXERR, AR_IMR_TXOK, AR_IMR_TXURN, AR_INTR_ASYNC_CAUSE,
     AR_INTR_ASYNC_ENABLE, AR_INTR_ASYNC_MASK, AR_INTR_ASYNC_MASK_MCI, AR_INTR_MAC_IRQ,
     AR_INTR_SPURIOUS, AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_DEFAULT, AR_INTR_SYNC_ENABLE,
     AR_INTR_SYNC_MASK, AR_ISR,
@@ -42,6 +43,23 @@ pub const DEFAULT_IMR: u32 = AR_IMR_TXERR
     | AR_IMR_BCNMISC
     | AR_IMR_RXOK
     | AR_IMR_TXOK;
+
+/// The [`DEFAULT_IMR`] subset the RX-only ISR path actually services
+/// ([`crate::rx::RxRing::handle_interrupt`]): the receive causes whose
+/// completed descriptor the bounded drain consumes — `AR_IMR_RXOK` and
+/// `AR_IMR_RXDESC` (frames waiting in the ring) plus `AR_IMR_RXERR` (the
+/// errored descriptor is consumed and counted by the same drain).
+///
+/// [`DEFAULT_IMR`] also unmasks the TX causes, `AR_IMR_BCNMISC` and
+/// `AR_IMR_RXORN`; this handler reports none of those, so programming them
+/// would raise an interrupt the handler acks without handling — the
+/// silent-consumption defect. They stay masked until an owner exists: a
+/// future TX owner re-adds the TX/`BCNMISC` bits, and `AR_IMR_RXORN` needs
+/// an overrun report first.
+///
+/// `AR_IMR` shares its bit layout with `AR_ISR` (`reg.h:266`), so this is
+/// also the write-1-to-clear value [`ack_mask`] writes to `AR_ISR`.
+pub const RX_DRAIN_IMR: u32 = AR_IMR_RXOK | AR_IMR_RXDESC | AR_IMR_RXERR;
 
 /// `ath9k_hw_intrpend` (`mac.c:758-779`): true when the async cause has
 /// `AR_INTR_MAC_IRQ` (or MCI) or the sync cause has any
@@ -97,8 +115,22 @@ pub fn init_interrupt_masks<M: Mmio>(mmio: &mut M, imr: u32) {
 }
 
 /// Ack all pending interrupts: `REG_WRITE(ah, AR_ISR, ~0)` (`hw.c:1721`).
+///
+/// Reset-context write only. An interrupt handler must use [`ack_mask`]
+/// instead: the all-ones write also clears latched causes the handler does
+/// not service (TX, `BCNMISC`, `RXORN`), which is exactly the
+/// silent-consumption defect this module's [`RX_DRAIN_IMR`] mask removes.
 pub fn ack<M: Mmio>(mmio: &mut M) {
     mmio.write32(AR_ISR, !0);
+}
+
+/// Ack exactly the pending causes in `mask`: `AR_ISR` is
+/// write-1-to-clear (`reg.h:179`), so only the written bits clear. A latched
+/// cause outside `mask` (e.g. a TX bit) stays pending on the cause register
+/// and re-raises the line, so an owner that does not exist yet cannot lose
+/// its interrupt — it just is not silently consumed either.
+pub fn ack_mask<M: Mmio>(mmio: &mut M, mask: u32) {
+    mmio.write32(AR_ISR, mask);
 }
 
 #[cfg(test)]
@@ -206,6 +238,30 @@ mod tests {
         let mut mmio = MockMmio::default();
         ack(&mut mmio);
         assert!(mmio.writes().contains(&(AR_ISR, !0)));
+    }
+
+    #[test]
+    fn rx_drain_imr_covers_only_serviced_rx_causes() {
+        // The handler drains completed RX descriptors: RXOK + RXDESC +
+        // RXERR (`reg.h:267-271`). TX, BCNMISC and RXORN have no owner in
+        // this crate and must stay masked.
+        assert_eq!(RX_DRAIN_IMR, AR_IMR_RXOK | AR_IMR_RXDESC | AR_IMR_RXERR);
+        assert_eq!(
+            RX_DRAIN_IMR
+                & (AR_IMR_TXOK | AR_IMR_TXERR | AR_IMR_TXURN | AR_IMR_BCNMISC | AR_IMR_RXORN),
+            0
+        );
+    }
+
+    #[test]
+    fn ack_mask_clears_only_the_written_bits() {
+        // Write-1-to-clear (`reg.h:179`): the written value names exactly
+        // the cleared causes, so a latched TX/error bit is not consumed.
+        let mut mmio = MockMmio::default();
+        ack_mask(&mut mmio, RX_DRAIN_IMR);
+        assert!(mmio.writes().contains(&(AR_ISR, RX_DRAIN_IMR)));
+        assert_eq!(RX_DRAIN_IMR & AR_IMR_TXOK, 0);
+        assert_eq!(RX_DRAIN_IMR & AR_IMR_TXERR, 0);
     }
 
     #[test]

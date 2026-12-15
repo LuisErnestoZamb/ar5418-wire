@@ -43,7 +43,7 @@
 use crate::ani::ATH_DEFAULT_NOISE_FLOOR;
 use crate::error::Error;
 use crate::intr::{
-    DEFAULT_IMR, ack, enable_interrupts, init_interrupt_masks, intrpend, kill_interrupts,
+    RX_DRAIN_IMR, ack_mask, enable_interrupts, init_interrupt_masks, intrpend, kill_interrupts,
 };
 use crate::platform::{Delay, DmaDir, Mmio, RxDma};
 use crate::regs::{
@@ -216,8 +216,8 @@ pub enum IrqOutcome {
     /// all-ones read): nothing was acked and the ring was not touched,
     /// so the kernel can return "not handled" to the IRQ dispatcher.
     NotOurs,
-    /// This chip raised the interrupt: `AR_ISR` was acked first, then the
-    /// ring was drained within the caller's budget.
+    /// This chip raised the interrupt: the serviced RX causes were acked
+    /// first, then the ring was drained within the caller's budget.
     Handled(RxDrain),
 }
 
@@ -302,8 +302,9 @@ impl<R: RxDma> RxRing<R> {
     /// `recv.c:441-470`; `ath9k_hw_setrxfilter`, `hw.c:2891-2912`;
     /// `ath9k_hw_startpcureceive`, `mac.c:675-683`). On an
     /// interrupt-configured ring ([`RxConfig::interrupt`]) `start` then
-    /// programs [`DEFAULT_IMR`](crate::intr::DEFAULT_IMR) and enables the
-    /// interrupt line; a polled ring programs neither.
+    /// programs [`RX_DRAIN_IMR`](crate::intr::RX_DRAIN_IMR) — only the RX
+    /// causes this handler services — and enables the interrupt line; a
+    /// polled ring programs neither.
     pub fn start<M: Mmio>(&mut self, mmio: &mut M) -> Result<(), Error> {
         if self.started {
             return Ok(());
@@ -326,11 +327,13 @@ impl<R: RxDma> RxRing<R> {
             // Program the mask before enabling the line, so no IRQ can
             // fire with stale masks: `ath9k_hw_init_interrupt_masks`
             // (`hw.c:930-1003`) then `__ath9k_hw_enable_interrupts`
-            // (`mac.c:809-836`, MSI path skipped). `DEFAULT_IMR` also
-            // unmasks TX/beacon-misc bits; those wake
-            // `handle_interrupt`, which acks and drains zero RX frames —
-            // harmless, and exactly what the kernel wants once TX runs.
-            init_interrupt_masks(mmio, DEFAULT_IMR);
+            // (`mac.c:809-836`, MSI path skipped). The mask is
+            // `RX_DRAIN_IMR`, not upstream's `DEFAULT_IMR`: upstream's
+            // extra TX/beacon-misc/RXORN bits would raise interrupts this
+            // RX-only handler acks without handling (their completions
+            // would be silently consumed). They stay masked until an
+            // owner exists.
+            init_interrupt_masks(mmio, RX_DRAIN_IMR);
             enable_interrupts(mmio, false);
         }
         Ok(())
@@ -734,10 +737,14 @@ impl<R: RxDma> RxRing<R> {
     ///    spurious all-ones read. No pending cause ⇒
     ///    [`IrqOutcome::NotOurs`]: **no ack, no drain, ring untouched**
     ///    (the line belongs to another device, or fired spuriously).
-    /// 3. [`ack`](crate::intr::ack) (`REG_WRITE(AR_ISR, ~0)`,
-    ///    `hw.c:1721`) runs *before* the drain, so a frame that arrives
-    ///    while draining re-pends its cause instead of being cleared by
-    ///    a late ack.
+    /// 3. [`ack_mask`](crate::intr::ack_mask) writes the serviced RX causes
+    ///    ([`RX_DRAIN_IMR`](crate::intr::RX_DRAIN_IMR)) to the
+    ///    write-1-to-clear `AR_ISR` *before* the drain, so a frame that
+    ///    arrives while draining re-pends its cause instead of being
+    ///    cleared by a late ack. Latched causes outside the mask (TX,
+    ///    beacon-misc, `RXORN`) stay pending on the cause register — a
+    ///    full-register `~0` ack would consume them without an owner
+    ///    handling them.
     /// 4. The ring drains via
     ///    [`process_isr_limited`](RxRing::process_isr_limited); its
     ///    [`RxDrain::more_pending`] tells the kernel whether leftovers
@@ -771,7 +778,10 @@ impl<R: RxDma> RxRing<R> {
         if !intrpend(mmio) {
             return Ok(IrqOutcome::NotOurs);
         }
-        ack(mmio);
+        // Ack only the serviced RX causes: `AR_ISR` is write-1-to-clear,
+        // so a latched TX/beacon-misc/RXORN cause is left pending instead
+        // of being silently consumed by a full-register `~0` write.
+        ack_mask(mmio, RX_DRAIN_IMR);
         Ok(IrqOutcome::Handled(
             self.process_isr_limited(buffer, budget, f)?,
         ))
@@ -794,11 +804,11 @@ fn bump(counter: &mut u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::intr::DEFAULT_IMR;
+    use crate::intr::{DEFAULT_IMR, RX_DRAIN_IMR};
     use crate::regs::{
-        AR_IER, AR_IER_DISABLE, AR_IER_ENABLE, AR_IMR, AR_INTR_ASYNC_CAUSE, AR_INTR_ASYNC_ENABLE,
-        AR_INTR_MAC_IRQ, AR_INTR_SPURIOUS, AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_DEFAULT,
-        AR_INTR_SYNC_ENABLE, AR_ISR,
+        AR_IER, AR_IER_DISABLE, AR_IER_ENABLE, AR_IMR, AR_IMR_BCNMISC, AR_IMR_RXORN, AR_IMR_TXERR,
+        AR_IMR_TXOK, AR_IMR_TXURN, AR_INTR_ASYNC_CAUSE, AR_INTR_ASYNC_ENABLE, AR_INTR_MAC_IRQ,
+        AR_INTR_SPURIOUS, AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_DEFAULT, AR_INTR_SYNC_ENABLE, AR_ISR,
     };
     use crate::test_support::{MockDelay, MockDma, MockMmio};
     use std::vec;
@@ -1691,13 +1701,20 @@ mod tests {
         let mut mmio = MockMmio::default();
         irq.start(&mut mmio).unwrap();
         let writes = mmio.writes();
-        assert!(writes.contains(&(AR_IMR, DEFAULT_IMR)));
+        // Only the serviced RX causes may be unmasked: a TX/beacon-misc/
+        // RXORN interrupt would be acked by `handle_interrupt` without an
+        // owner handling it.
+        assert!(writes.contains(&(AR_IMR, RX_DRAIN_IMR)));
+        assert!(
+            !writes.contains(&(AR_IMR, DEFAULT_IMR)),
+            "upstream's DEFAULT_IMR unmasks causes this handler does not own"
+        );
         assert!(writes.contains(&(AR_IER, AR_IER_ENABLE)));
         assert!(writes.contains(&(AR_INTR_ASYNC_ENABLE, AR_INTR_MAC_IRQ)));
         assert!(writes.contains(&(AR_INTR_SYNC_ENABLE, AR_INTR_SYNC_DEFAULT)));
         let imr_at = writes
             .iter()
-            .position(|w| *w == (AR_IMR, DEFAULT_IMR))
+            .position(|w| *w == (AR_IMR, RX_DRAIN_IMR))
             .unwrap();
         let ier_at = writes
             .iter()
@@ -1805,7 +1822,7 @@ mod tests {
         let mut buffer = [0u8; 256];
         let outcome = ring
             .handle_interrupt(&mut shared, &mut buffer, 8, |_, _| {
-                saw_ack_at_delivery.set(mmio.borrow().writes().contains(&(AR_ISR, !0)));
+                saw_ack_at_delivery.set(mmio.borrow().writes().contains(&(AR_ISR, RX_DRAIN_IMR)));
             })
             .unwrap();
         assert_eq!(
@@ -1882,7 +1899,39 @@ mod tests {
             .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {})
             .unwrap_err();
         assert_eq!(err, Error::DmaShortRead { want: 60, got: 59 });
-        assert!(mmio.writes().contains(&(AR_ISR, !0)));
+        assert!(mmio.writes().contains(&(AR_ISR, RX_DRAIN_IMR)));
         assert_eq!(ring.stats().dropped, 1);
+    }
+
+    #[test]
+    fn handle_interrupt_acks_only_the_serviced_rx_bits() {
+        // Mutation killed: a full-register `REG_WRITE(AR_ISR, ~0)` ack
+        // would also clear a latched TX/error/beacon-misc cause the
+        // handler never reports — silently consuming another owner's
+        // interrupt. The written value must name exactly the serviced RX
+        // causes (`AR_ISR` is write-1-to-clear, `reg.h:179`).
+        let mut ring = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_MAC_IRQ);
+
+        let mut buffer = [0u8; 256];
+        let outcome = ring
+            .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {})
+            .unwrap();
+        assert!(matches!(outcome, IrqOutcome::Handled(_)));
+        // Exactly the RX causes were cleared, all-ones was not written.
+        assert!(mmio.writes().contains(&(AR_ISR, RX_DRAIN_IMR)));
+        assert!(!mmio.writes().contains(&(AR_ISR, !0)), "must not ack ~0");
+        // ...and the ack value carries none of the unowned causes.
+        assert_eq!(
+            RX_DRAIN_IMR
+                & (AR_IMR_TXOK | AR_IMR_TXERR | AR_IMR_TXURN | AR_IMR_BCNMISC | AR_IMR_RXORN),
+            0,
+            "TX/error/beacon/overrun causes must not be consumed by the RX handler"
+        );
+        assert_eq!(ring.stats().frames, 1);
     }
 }

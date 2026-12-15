@@ -116,6 +116,8 @@ pub const AR_ISR_MIB: u32 = 0x0000_1000;
 pub const AR_IMR: u32 = 0x00A0;
 /// `AR_IMR_RXOK` (`reg.h:267`).
 pub const AR_IMR_RXOK: u32 = AR_ISR_RXOK;
+/// `AR_IMR_RXDESC` (`reg.h:268`).
+pub const AR_IMR_RXDESC: u32 = AR_ISR_RXDESC;
 /// `AR_IMR_RXERR` (`reg.h:271`).
 pub const AR_IMR_RXERR: u32 = AR_ISR_RXERR;
 /// `AR_IMR_RXORN` (`reg.h:274`).
