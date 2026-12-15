@@ -23,6 +23,20 @@
 //! each processed descriptor is appended to the tail after its status words
 //! are cleared. This mirrors Linux and avoids the hardware overwriting a
 //! descriptor the CPU has not consumed yet.
+//!
+//! ## Interrupt-driven RX and the bounded poll fallback
+//!
+//! The primary path is interrupt-driven: the kernel ISR drains the ring
+//! through [`RxRing::process_isr_limited`] (or [`RxRing::process_isr`]),
+//! which processes at most a caller-supplied descriptor budget and reports
+//! in [`RxDrain::more_pending`] whether done descriptors remain. The drain
+//! is bounded because an unbounded ISR loop can be starved forever by a
+//! flooded receive path; leftovers are picked up by the **bounded poll
+//! fallback** — repeated bounded drains, or a `next()` loop in task
+//! context (never an unbounded loop in IRQ context). Rings configured
+//! without [`RxConfig::interrupt`] keep using plain `next()` polling with
+//! exactly the same recycle semantics; both paths share one descriptor
+//! state machine, so a frame is never delivered twice or skipped.
 
 use crate::ani::ATH_DEFAULT_NOISE_FLOOR;
 use crate::error::Error;
@@ -165,6 +179,29 @@ pub struct RxFrameInfo {
     pub rssi_ant: [i8; 3],
     /// 32-bit TSF snapshot from `ds_rxstatus2` (`mac.h:538`).
     pub tsf: u32,
+}
+
+/// Maximum number of descriptors [`RxRing::process_isr`] drains in one
+/// call. This is crate policy, not a hardware register: it bounds the
+/// time the kernel spends in the interrupt handler on the 2.16 GHz Merom
+/// target. Descriptors left over (`RxDrain::more_pending`) go through the
+/// bounded poll fallback (see the module docs), never an unbounded
+/// in-IRQ loop.
+pub const MAX_ISR_DESCRIPTORS: usize = 32;
+
+/// Outcome of one bounded ISR drain ([`RxRing::process_isr_limited`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxDrain {
+    /// Frames delivered to the callback.
+    pub delivered: usize,
+    /// Descriptors consumed, including dropped (corrupt/short/truncated)
+    /// ones. The caller's budget in `process_isr_limited` bounds this
+    /// count, so a flood of error frames cannot spin the handler either.
+    pub processed: usize,
+    /// True when the budget ran out while the next descriptor is already
+    /// done (including a zero budget with a done descriptor waiting).
+    /// The kernel must drain the rest through the bounded poll fallback.
+    pub more_pending: bool,
 }
 
 /// Non-EDMA RX ring over injected DMA memory.
@@ -460,11 +497,26 @@ impl<R: RxDma> RxRing<R> {
     /// `ath9k_hw_setuprxdesc`, `ar9002_mac.c:415`), then link the descriptor
     /// back into the chain (`recv.c:63-68`). Unlinking before clearing keeps
     /// the DMA engine away from a descriptor the CPU is rewriting.
+    ///
+    /// The recycle also re-runs the `ath9k_hw_setuprxdesc` write set
+    /// (`ar9002_mac.c:406-417`): `ds_data` and `ds_ctl1` (buffer length,
+    /// plus `AR_RxIntrReq` on an interrupt-configured ring) are rewritten
+    /// before the descriptor is linked back, so per-descriptor interrupt
+    /// delivery survives whatever the hardware did to the descriptor
+    /// while the frame was in flight.
     fn recycle(&mut self, slot: usize) -> Result<(), Error> {
         self.dma.write_desc(slot, RX_DESC_LINK, 0);
         for word in RX_STATUS0..=RX_STATUS8 {
             self.dma.write_desc(slot, word, 0);
         }
+        let data = checked_addr(self.dma.buf_phys(slot), slot)?;
+        self.dma.write_desc(slot, RX_DESC_DATA, data);
+        let intr_req = if self.interrupt { AR_RX_INTR_REQ } else { 0 };
+        self.dma.write_desc(
+            slot,
+            RX_DESC_CTL1,
+            (self.buf_len as u32 & AR_BUF_LEN) | intr_req,
+        );
         self.dma.sync(DmaDir::ToDevice);
 
         let tail = self.tail;
@@ -519,35 +571,56 @@ impl<R: RxDma> RxRing<R> {
         &mut self.dma
     }
 
-    /// Process all available frames in ISR context.
+    /// Process available frames in ISR context, bounded by `budget`.
     ///
     /// Calls `f` for each successfully received frame with the frame info and
     /// a slice of the frame data (without FCS). The same `buffer` is reused
     /// for every frame; the callback must consume the data before returning.
     /// Frames that do not fit in `buffer` are dropped and counted in
     /// [`RxStats::truncated`]; other errors (DMA short read) stop processing
-    /// and return the error.
+    /// and return the error with its real `want`/`got` values.
     ///
-    /// Returns the number of frames successfully delivered to the callback.
+    /// At most `budget` descriptors are consumed (delivered *and*
+    /// dropped ones count, so an error flood is bounded too), then the
+    /// drain stops even if more descriptors are done. [`RxDrain`] reports
+    /// how many frames were delivered and whether done descriptors remain
+    /// (`more_pending`, probed with one status read when the budget is
+    /// exhausted; a zero budget therefore touches no descriptor but still
+    /// reports pending work). Leftovers belong to the bounded poll
+    /// fallback (see the module docs), never to an unbounded ISR loop.
     ///
     /// # ISR safety
     ///
     /// This method performs no allocation, takes no locks, and issues only
-    /// the same volatile descriptor accesses and DMA barriers as [`RxRing::next`].
+    /// the same volatile descriptor accesses and DMA barriers as [`RxRing::next`]
+    /// (plus at most one extra status read for the `more_pending` probe).
     /// It is suitable for direct use in an interrupt handler, provided the
     /// [`RxDma`] implementation is also ISR-safe.
-    pub fn process_isr<F>(&mut self, buffer: &mut [u8], mut f: F) -> Result<usize, Error>
+    pub fn process_isr_limited<F>(
+        &mut self,
+        buffer: &mut [u8],
+        budget: usize,
+        mut f: F,
+    ) -> Result<RxDrain, Error>
     where
         F: FnMut(RxFrameInfo, &[u8]),
     {
-        let mut count = 0;
-        loop {
+        if !self.started {
+            return Err(Error::RxNotStarted);
+        }
+        let mut drain = RxDrain {
+            delivered: 0,
+            processed: 0,
+            more_pending: false,
+        };
+        while drain.processed < budget {
             let next_before = self.next;
             match self.next(buffer) {
                 Ok(Some(info)) => {
                     let frame_data = &buffer[..info.len];
                     f(info, frame_data);
-                    count += 1;
+                    drain.delivered += 1;
+                    drain.processed += 1;
                 }
                 Ok(None) => {
                     // If the ring didn't advance, the descriptor is not done — stop.
@@ -555,20 +628,54 @@ impl<R: RxDma> RxRing<R> {
                     if self.next == next_before {
                         break;
                     }
+                    drain.processed += 1;
                 }
                 Err(Error::RxBufferTooSmall { .. }) => {
                     // Frame already dropped and counted in stats; continue to next.
-                    continue;
+                    drain.processed += 1;
                 }
-                Err(Error::DmaShortRead { .. }) => {
+                Err(Error::DmaShortRead { want, got }) => {
                     // Frame already dropped and counted in stats; stop to avoid
-                    // repeated DMA failures on the same descriptor.
-                    return Err(Error::DmaShortRead { want: 0, got: 0 });
+                    // repeated DMA failures on the same descriptor, keeping the
+                    // real byte counts for the caller.
+                    return Err(Error::DmaShortRead { want, got });
                 }
                 Err(e) => return Err(e),
             }
         }
-        Ok(count)
+        // Only an exhausted budget needs the probe: an early stop already
+        // knows the next descriptor is not done.
+        drain.more_pending = drain.processed >= budget && self.next_is_done();
+        Ok(drain)
+    }
+
+    /// Is the descriptor at the head of the ring already done?
+    ///
+    /// One DMA barrier plus one status read; used only for the
+    /// `more_pending` probe after a budget is exhausted.
+    fn next_is_done(&mut self) -> bool {
+        if !self.started {
+            return false;
+        }
+        self.dma.sync(DmaDir::FromDevice);
+        self.dma.read_desc(self.next, RX_STATUS8) & AR_RX_DONE != 0
+    }
+
+    /// Process available frames in ISR context, bounded by
+    /// [`MAX_ISR_DESCRIPTORS`].
+    ///
+    /// Compatibility wrapper over [`RxRing::process_isr_limited`]: it
+    /// returns only the delivered count, so it cannot report leftover
+    /// work — callers that need `more_pending` for the bounded poll
+    /// fallback should use the limited form. Semantics are otherwise
+    /// identical: no allocation, no locks, same recycle path as polling.
+    pub fn process_isr<F>(&mut self, buffer: &mut [u8], f: F) -> Result<usize, Error>
+    where
+        F: FnMut(RxFrameInfo, &[u8]),
+    {
+        Ok(self
+            .process_isr_limited(buffer, MAX_ISR_DESCRIPTORS, f)?
+            .delivered)
     }
 }
 
@@ -1207,7 +1314,9 @@ mod tests {
             })
             .unwrap_err();
 
-        assert!(matches!(err, Error::DmaShortRead { .. }));
+        // The real byte counts survive (mutation: masking them to {0, 0}
+        // in `process_isr_limited` would fail this exact equality).
+        assert_eq!(err, Error::DmaShortRead { want: 60, got: 59 });
         // The frame was dropped and counted
         assert_eq!(ring.stats().dropped, 1);
         assert_eq!(delivered.len(), 0);
@@ -1218,6 +1327,11 @@ mod tests {
         let mut ring = ring(4, 512);
         let mut buffer = [0u8; 256];
         let err = ring.process_isr(&mut buffer, |_, _| {}).unwrap_err();
+        assert_eq!(err, Error::RxNotStarted);
+        // The limited form fails closed the same way, even with budget 0.
+        let err = ring
+            .process_isr_limited(&mut buffer, 0, |_, _| {})
+            .unwrap_err();
         assert_eq!(err, Error::RxNotStarted);
     }
 
@@ -1266,5 +1380,187 @@ mod tests {
         assert_eq!(ring_poll.next, ring_isr.next);
         assert_eq!(ring_poll.tail, ring_isr.tail);
         assert_eq!(ring_poll.stats().frames, ring_isr.stats().frames);
+    }
+
+    #[test]
+    fn limited_drain_stops_at_budget_and_reports_more_pending() {
+        // Mutation killed: ignoring `budget` and draining everything
+        // would deliver 3 and report more_pending=false on the first call.
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        ring.dma_mut()
+            .inject_frame(1, &frame(80), 0x12, 0xC0, 0x2222_2222);
+        ring.dma_mut()
+            .inject_frame(2, &frame(100), 0x18, 0xD0, 0x3333_3333);
+
+        let mut buffer = [0u8; 256];
+        let mut delivered = 0usize;
+        let drain = ring
+            .process_isr_limited(&mut buffer, 2, |_, _| delivered += 1)
+            .unwrap();
+        assert_eq!(
+            drain,
+            RxDrain {
+                delivered: 2,
+                processed: 2,
+                more_pending: true
+            }
+        );
+        assert_eq!(delivered, 2);
+        assert_eq!(ring.next, 2);
+
+        // The bounded poll fallback picks up the leftover descriptor.
+        let drain = ring
+            .process_isr_limited(&mut buffer, 8, |_, _| delivered += 1)
+            .unwrap();
+        assert_eq!(
+            drain,
+            RxDrain {
+                delivered: 1,
+                processed: 1,
+                more_pending: false
+            }
+        );
+        assert_eq!(delivered, 3);
+        assert_eq!(ring.stats().frames, 3);
+    }
+
+    #[test]
+    fn limited_drain_zero_budget_touches_nothing_but_peeks() {
+        // Mutation killed: treating budget 0 as "unlimited", or skipping
+        // the pending probe, would deliver the frame or report false.
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+
+        let mut buffer = [0u8; 256];
+        let mut delivered = 0usize;
+        let drain = ring
+            .process_isr_limited(&mut buffer, 0, |_, _| delivered += 1)
+            .unwrap();
+        assert_eq!(
+            drain,
+            RxDrain {
+                delivered: 0,
+                processed: 0,
+                more_pending: true
+            }
+        );
+        assert_eq!(delivered, 0);
+        assert_eq!(ring.stats().frames, 0);
+        assert_eq!(ring.next, 0);
+        assert_ne!(ring.dma().desc_word(0, RX_STATUS8) & AR_RX_DONE, 0);
+    }
+
+    #[test]
+    fn limited_drain_counts_dropped_descriptors_against_budget() {
+        // Mutation killed: counting only delivered frames against the
+        // budget would deliver slot 2 as well (2 delivered, not 1).
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        ring.dma_mut()
+            .set_status(0, RX_STATUS8, AR_RX_DONE | AR_RX_CRC_ERR);
+        ring.dma_mut()
+            .inject_frame(1, &frame(80), 0x12, 0xC0, 0x2222_2222);
+        ring.dma_mut()
+            .inject_frame(2, &frame(100), 0x18, 0xD0, 0x3333_3333);
+
+        let mut buffer = [0u8; 256];
+        let drain = ring.process_isr_limited(&mut buffer, 2, |_, _| {}).unwrap();
+        assert_eq!(
+            drain,
+            RxDrain {
+                delivered: 1,
+                processed: 2,
+                more_pending: true
+            }
+        );
+        assert_eq!(ring.stats().crc_errors, 1);
+        assert_eq!(ring.stats().dropped, 1);
+        assert_eq!(ring.next, 2);
+    }
+
+    #[test]
+    fn process_isr_is_bounded_by_max_isr_descriptors() {
+        // Mutation killed: restoring the old unbounded loop would deliver
+        // all 40 injected frames instead of stopping at the cap.
+        let mut ring = RxRing::new(
+            MockDma::new(64, 512),
+            &RxConfig {
+                entries: 64,
+                buf_len: 512,
+                timeout_us: 1_000,
+                interrupt: true,
+            },
+        )
+        .expect("ring config should be valid");
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        for slot in 0..40 {
+            ring.dma_mut()
+                .inject_frame(slot, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        }
+
+        let mut buffer = [0u8; 256];
+        let count = ring.process_isr(&mut buffer, |_, _| {}).unwrap();
+        assert_eq!(count, MAX_ISR_DESCRIPTORS);
+        assert_eq!(
+            ring.stats().frames,
+            u32::try_from(MAX_ISR_DESCRIPTORS).unwrap()
+        );
+        assert_eq!(ring.next, MAX_ISR_DESCRIPTORS);
+    }
+
+    #[test]
+    fn recycle_restores_rx_intr_req_and_data() {
+        // Mutation killed: dropping the `ath9k_hw_setuprxdesc` rewrite
+        // from `recycle` would leave the stomped ctl1/data in place.
+        let mut irq_ring = RxRing::new(
+            MockDma::new(4, 512),
+            &RxConfig {
+                entries: 4,
+                buf_len: 512,
+                timeout_us: 1_000,
+                interrupt: true,
+            },
+        )
+        .expect("ring config should be valid");
+        let mut mmio = MockMmio::default();
+        irq_ring.start(&mut mmio).unwrap();
+        irq_ring
+            .dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        // Simulate the hardware stomping the control words in flight.
+        irq_ring.dma_mut().set_status(0, RX_DESC_CTL1, 0);
+        irq_ring.dma_mut().set_status(0, RX_DESC_DATA, 0);
+
+        let mut out = [0u8; 128];
+        irq_ring
+            .next(&mut out)
+            .unwrap()
+            .expect("frame should arrive");
+        assert_eq!(
+            irq_ring.dma().desc_word(0, RX_DESC_CTL1),
+            512 | AR_RX_INTR_REQ
+        );
+        assert_eq!(irq_ring.dma().desc_word(0, RX_DESC_DATA), 0x2000_0000);
+
+        // A polled ring recycles without ever gaining the interrupt bit.
+        let mut polled = ring(4, 512);
+        polled.start(&mut mmio).unwrap();
+        polled
+            .dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        polled.dma_mut().set_status(0, RX_DESC_CTL1, 0);
+        polled.next(&mut out).unwrap().expect("frame should arrive");
+        assert_eq!(polled.dma().desc_word(0, RX_DESC_CTL1), 512);
     }
 }

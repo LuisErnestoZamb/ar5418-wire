@@ -194,7 +194,10 @@ pub use platform::{Delay, DmaDir, Mmio, PciConfig, RxDma};
 pub use probe::{DeviceInfo, IdentityInfo, ProbeConfig, probe, probe_identity_only};
 pub use regdom::{ChannelFlags, RegDomain, RegulatoryDomain};
 pub use regs::{MacRevision, decode_srev};
-pub use rx::{MONITOR_RX_FILTER, RxConfig, RxFrameInfo, RxRing, RxStats, SCAN_RX_FILTER};
+pub use rx::{
+    MAX_ISR_DESCRIPTORS, MONITOR_RX_FILTER, RxConfig, RxDrain, RxFrameInfo, RxRing, RxStats,
+    SCAN_RX_FILTER,
+};
 pub use scan::{BssEntry, MAX_BSS, ScanCache, ScanUpdate};
 pub use sta::{STA_ID1_HIGH_STA, program_station_mac};
 pub use tx::{TxConfig, TxDma, TxError, TxRing, TxStats, TxStatus};
