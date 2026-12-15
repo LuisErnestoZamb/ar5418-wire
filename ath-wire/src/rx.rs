@@ -722,10 +722,13 @@ impl<R: RxDma> RxRing<R> {
     /// (issue #10), so the kernel must not assume an interrupt is ours.
     /// The sequence is:
     ///
-    /// 1. A ring configured for polling ([`RxConfig::interrupt`] false)
-    ///    fails closed with [`Error::RxInterruptNotEnabled`] before any
-    ///    register is touched — acking/draining it would double-deliver
-    ///    frames the poll loop also owns.
+    /// 1. Fail-closed entry gates, before any register is touched: a ring
+    ///    configured for polling ([`RxConfig::interrupt`] false) fails with
+    ///    [`Error::RxInterruptNotEnabled`] — acking/draining it would
+    ///    double-deliver frames the poll loop also owns — and a ring
+    ///    [`RxRing::start`] has not run fails with [`Error::RxNotStarted`],
+    ///    so the handler never probes or acks interrupt state its `start`
+    ///    sequence never programmed.
     /// 2. [`intrpend`](crate::intr::intrpend) (`ath9k_hw_intrpend`,
     ///    `mac.c:758-779`) reads the async/sync causes, excluding the
     ///    spurious all-ones read. No pending cause ⇒
@@ -757,6 +760,13 @@ impl<R: RxDma> RxRing<R> {
     {
         if !self.interrupt {
             return Err(Error::RxInterruptNotEnabled);
+        }
+        // Fail closed before any MMIO: an unstarted ring has had no
+        // interrupt state programmed (no IMR, no IER, no RXE), so probing
+        // the pending causes or acking `AR_ISR` here would read and clear
+        // hardware the start sequence never set up.
+        if !self.started {
+            return Err(Error::RxNotStarted);
         }
         if !intrpend(mmio) {
             return Ok(IrqOutcome::NotOurs);
@@ -1829,6 +1839,30 @@ mod tests {
         assert!(!mmio.writes().contains(&(AR_ISR, !0)));
         assert_eq!(ring.stats().frames, 0);
         assert_eq!(ring.next, 0);
+    }
+
+    #[test]
+    fn handle_interrupt_before_start_touches_no_registers() {
+        // Mutation killed: probing the pending causes or acking before the
+        // `started` gate would leave a read/write in the logs — the handler
+        // must not touch interrupt state `start` never programmed.
+        let mut ring = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_MAC_IRQ);
+
+        let mut buffer = [0u8; 256];
+        let err = ring
+            .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {})
+            .unwrap_err();
+        assert_eq!(err, Error::RxNotStarted);
+        assert!(
+            mmio.read_log.is_empty(),
+            "no MMIO read may precede the started gate"
+        );
+        assert!(
+            mmio.writes().is_empty(),
+            "no MMIO write may precede the started gate"
+        );
     }
 
     #[test]

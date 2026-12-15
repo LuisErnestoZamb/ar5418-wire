@@ -17,9 +17,10 @@
 //!
 //! Composition for a shared IRQ line lives in
 //! [`RxRing::handle_interrupt`](crate::rx::RxRing::handle_interrupt):
-//! intrpend gate → [`ack`] → bounded RX drain. An interrupt-configured
-//! ring programs these registers in `start`/`stop`; a polled ring never
-//! touches them.
+//! fail-closed entry gates (polled or unstarted rings error out before any
+//! register is touched) → intrpend gate → [`ack`] → bounded RX drain. An
+//! interrupt-configured ring programs these registers in `start`/`stop`; a
+//! polled ring never touches them.
 
 use crate::platform::Mmio;
 use crate::regs::{
