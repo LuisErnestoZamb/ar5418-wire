@@ -26,9 +26,11 @@
 //!
 //! ## Interrupt-driven RX and the bounded poll fallback
 //!
-//! The primary path is interrupt-driven: the kernel ISR drains the ring
-//! through [`RxRing::process_isr_limited`] (or [`RxRing::process_isr`]),
-//! which processes at most a caller-supplied descriptor budget and reports
+//! The primary path is interrupt-driven: the kernel ISR enters through
+//! [`RxRing::handle_interrupt`] (shared-line gate, ack, then drain) and
+//! drains the ring through [`RxRing::process_isr_limited`] (or
+//! [`RxRing::process_isr`]), which processes at most a caller-supplied
+//! descriptor budget and reports
 //! in [`RxDrain::more_pending`] whether done descriptors remain. The drain
 //! is bounded because an unbounded ISR loop can be starved forever by a
 //! flooded receive path; leftovers are picked up by the **bounded poll
@@ -40,6 +42,9 @@
 
 use crate::ani::ATH_DEFAULT_NOISE_FLOOR;
 use crate::error::Error;
+use crate::intr::{
+    DEFAULT_IMR, ack, enable_interrupts, init_interrupt_masks, intrpend, kill_interrupts,
+};
 use crate::platform::{Delay, DmaDir, Mmio, RxDma};
 use crate::regs::{
     AH_TIME_QUANTUM_US, AH_WAIT_TIMEOUT_US, AR_BUF_LEN, AR_CR, AR_CR_RXD, AR_CR_RXE, AR_DATA_LEN,
@@ -204,6 +209,18 @@ pub struct RxDrain {
     pub more_pending: bool,
 }
 
+/// Result of [`RxRing::handle_interrupt`] on a shared IRQ line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrqOutcome {
+    /// The pending causes are not this chip's (or are the spurious
+    /// all-ones read): nothing was acked and the ring was not touched,
+    /// so the kernel can return "not handled" to the IRQ dispatcher.
+    NotOurs,
+    /// This chip raised the interrupt: `AR_ISR` was acked first, then the
+    /// ring was drained within the caller's budget.
+    Handled(RxDrain),
+}
+
 /// Non-EDMA RX ring over injected DMA memory.
 #[derive(Debug)]
 pub struct RxRing<R: RxDma> {
@@ -283,7 +300,10 @@ impl<R: RxDma> RxRing<R> {
     /// Program `AR_RXDP`, the 128-byte DMA burst size, the scan filter and
     /// `AR_CR_RXE`, then unblock the RX block (`ath_startrecv`,
     /// `recv.c:441-470`; `ath9k_hw_setrxfilter`, `hw.c:2891-2912`;
-    /// `ath9k_hw_startpcureceive`, `mac.c:675-683`).
+    /// `ath9k_hw_startpcureceive`, `mac.c:675-683`). On an
+    /// interrupt-configured ring ([`RxConfig::interrupt`]) `start` then
+    /// programs [`DEFAULT_IMR`](crate::intr::DEFAULT_IMR) and enables the
+    /// interrupt line; a polled ring programs neither.
     pub fn start<M: Mmio>(&mut self, mmio: &mut M) -> Result<(), Error> {
         if self.started {
             return Ok(());
@@ -302,6 +322,17 @@ impl<R: RxDma> RxRing<R> {
         let diag = mmio.read32(AR_DIAG_SW);
         mmio.write32(AR_DIAG_SW, diag & !(AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT));
         self.started = true;
+        if self.interrupt {
+            // Program the mask before enabling the line, so no IRQ can
+            // fire with stale masks: `ath9k_hw_init_interrupt_masks`
+            // (`hw.c:930-1003`) then `__ath9k_hw_enable_interrupts`
+            // (`mac.c:809-836`, MSI path skipped). `DEFAULT_IMR` also
+            // unmasks TX/beacon-misc bits; those wake
+            // `handle_interrupt`, which acks and drains zero RX frames —
+            // harmless, and exactly what the kernel wants once TX runs.
+            init_interrupt_masks(mmio, DEFAULT_IMR);
+            enable_interrupts(mmio, false);
+        }
         Ok(())
     }
 
@@ -329,6 +360,12 @@ impl<R: RxDma> RxRing<R> {
     pub fn stop<M: Mmio, D: Delay>(&mut self, mmio: &mut M, delay: &mut D) -> Result<(), Error> {
         if !self.started {
             return Ok(());
+        }
+        if self.interrupt {
+            // Silence the line first (`ath9k_hw_kill_interrupts`,
+            // `mac.c:781-796`) so no RX interrupt lands while the ring
+            // is being torn down below.
+            kill_interrupts(mmio);
         }
         let diag = mmio.read32(AR_DIAG_SW);
         mmio.write32(AR_DIAG_SW, diag | AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
@@ -677,6 +714,58 @@ impl<R: RxDma> RxRing<R> {
             .process_isr_limited(buffer, MAX_ISR_DESCRIPTORS, f)?
             .delivered)
     }
+
+    /// Shared-IRQ entry point: gate on this chip's pending causes, ack,
+    /// then drain at most `budget` descriptors.
+    ///
+    /// The AR5418's IRQ line is shared with the rest of the chipset
+    /// (issue #10), so the kernel must not assume an interrupt is ours.
+    /// The sequence is:
+    ///
+    /// 1. A ring configured for polling ([`RxConfig::interrupt`] false)
+    ///    fails closed with [`Error::RxInterruptNotEnabled`] before any
+    ///    register is touched — acking/draining it would double-deliver
+    ///    frames the poll loop also owns.
+    /// 2. [`intrpend`](crate::intr::intrpend) (`ath9k_hw_intrpend`,
+    ///    `mac.c:758-779`) reads the async/sync causes, excluding the
+    ///    spurious all-ones read. No pending cause ⇒
+    ///    [`IrqOutcome::NotOurs`]: **no ack, no drain, ring untouched**
+    ///    (the line belongs to another device, or fired spuriously).
+    /// 3. [`ack`](crate::intr::ack) (`REG_WRITE(AR_ISR, ~0)`,
+    ///    `hw.c:1721`) runs *before* the drain, so a frame that arrives
+    ///    while draining re-pends its cause instead of being cleared by
+    ///    a late ack.
+    /// 4. The ring drains via
+    ///    [`process_isr_limited`](RxRing::process_isr_limited); its
+    ///    [`RxDrain::more_pending`] tells the kernel whether leftovers
+    ///    remain for the bounded poll fallback.
+    ///
+    /// A drain error (e.g. DMA short read) propagates *after* the ack:
+    /// the interrupt is already cleared, so retrying cannot livelock on
+    /// the same cause, and the failed descriptor was already recycled.
+    /// The `#![forbid(unsafe_code)]` crate composes only this logic; the
+    /// actual IRQ registration and dispatch stay in the kernel.
+    pub fn handle_interrupt<M: Mmio, F>(
+        &mut self,
+        mmio: &mut M,
+        buffer: &mut [u8],
+        budget: usize,
+        f: F,
+    ) -> Result<IrqOutcome, Error>
+    where
+        F: FnMut(RxFrameInfo, &[u8]),
+    {
+        if !self.interrupt {
+            return Err(Error::RxInterruptNotEnabled);
+        }
+        if !intrpend(mmio) {
+            return Ok(IrqOutcome::NotOurs);
+        }
+        ack(mmio);
+        Ok(IrqOutcome::Handled(
+            self.process_isr_limited(buffer, budget, f)?,
+        ))
+    }
 }
 
 fn checked_addr(addr: u64, slot: usize) -> Result<u32, Error> {
@@ -695,9 +784,28 @@ fn bump(counter: &mut u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intr::DEFAULT_IMR;
+    use crate::regs::{
+        AR_IER, AR_IER_DISABLE, AR_IER_ENABLE, AR_IMR, AR_INTR_ASYNC_CAUSE, AR_INTR_ASYNC_ENABLE,
+        AR_INTR_MAC_IRQ, AR_INTR_SPURIOUS, AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_DEFAULT,
+        AR_INTR_SYNC_ENABLE, AR_ISR,
+    };
     use crate::test_support::{MockDelay, MockDma, MockMmio};
     use std::vec;
     use std::vec::Vec;
+
+    fn irq_ring(entries: usize, buf_len: usize) -> RxRing<MockDma> {
+        RxRing::new(
+            MockDma::new(entries, buf_len),
+            &RxConfig {
+                entries,
+                buf_len,
+                timeout_us: 1_000,
+                interrupt: true,
+            },
+        )
+        .expect("ring config should be valid")
+    }
 
     fn ring(entries: usize, buf_len: usize) -> RxRing<MockDma> {
         RxRing::new(
@@ -1562,5 +1670,185 @@ mod tests {
         polled.dma_mut().set_status(0, RX_DESC_CTL1, 0);
         polled.next(&mut out).unwrap().expect("frame should arrive");
         assert_eq!(polled.dma().desc_word(0, RX_DESC_CTL1), 512);
+    }
+
+    #[test]
+    fn start_with_interrupt_programs_imr_before_enabling_ier() {
+        // Mutations killed: deleting the interrupt wiring from `start`
+        // (no IMR/IER writes), enabling IER before the mask (wrong
+        // order), or dropping the `interrupt` guard (polled ring writes).
+        let mut irq = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        irq.start(&mut mmio).unwrap();
+        let writes = mmio.writes();
+        assert!(writes.contains(&(AR_IMR, DEFAULT_IMR)));
+        assert!(writes.contains(&(AR_IER, AR_IER_ENABLE)));
+        assert!(writes.contains(&(AR_INTR_ASYNC_ENABLE, AR_INTR_MAC_IRQ)));
+        assert!(writes.contains(&(AR_INTR_SYNC_ENABLE, AR_INTR_SYNC_DEFAULT)));
+        let imr_at = writes
+            .iter()
+            .position(|w| *w == (AR_IMR, DEFAULT_IMR))
+            .unwrap();
+        let ier_at = writes
+            .iter()
+            .position(|w| *w == (AR_IER, AR_IER_ENABLE))
+            .unwrap();
+        assert!(imr_at < ier_at, "the mask must land before the enable");
+
+        // A polled ring programs neither register.
+        let mut polled = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        polled.start(&mut mmio).unwrap();
+        assert!(!mmio.writes().iter().any(|(offset, _)| *offset == AR_IER));
+        assert!(!mmio.writes().iter().any(|(offset, _)| *offset == AR_IMR));
+    }
+
+    #[test]
+    fn stop_with_interrupt_kills_interrupts_before_tearing_down() {
+        // Mutations killed: removing `kill_interrupts` from `stop`, or
+        // moving it after the RX-disable writes (first stop write would
+        // no longer be AR_IER=DISABLE).
+        let mut irq = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        let mut delay = MockDelay::default();
+        irq.start(&mut mmio).unwrap();
+        let mark = mmio.writes().len();
+        irq.stop(&mut mmio, &mut delay).unwrap();
+        let stop_writes = &mmio.writes()[mark..];
+        assert_eq!(stop_writes[0], (AR_IER, AR_IER_DISABLE));
+        assert!(stop_writes.contains(&(AR_INTR_ASYNC_ENABLE, 0)));
+        assert!(stop_writes.contains(&(AR_INTR_SYNC_ENABLE, 0)));
+
+        // A polled ring never writes the interrupt registers.
+        let mut polled = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        polled.start(&mut mmio).unwrap();
+        let mark = mmio.writes().len();
+        polled.stop(&mut mmio, &mut delay).unwrap();
+        assert!(
+            !mmio.writes()[mark..]
+                .iter()
+                .any(|(offset, _)| *offset == AR_IER)
+        );
+    }
+
+    #[test]
+    fn handle_interrupt_not_ours_when_no_cause_pending() {
+        // Mutation killed: acking/draining unconditionally on the shared
+        // line would write AR_ISR and deliver the waiting frame.
+        let mut ring = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, 0);
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, 0);
+
+        let mut buffer = [0u8; 256];
+        let mut delivered = 0usize;
+        let outcome = ring
+            .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| delivered += 1)
+            .unwrap();
+        assert_eq!(outcome, IrqOutcome::NotOurs);
+        assert!(!mmio.writes().contains(&(AR_ISR, !0)), "must not ack");
+        assert_eq!(delivered, 0);
+        assert_eq!(ring.stats().frames, 0);
+        assert_eq!(ring.next, 0);
+    }
+
+    #[test]
+    fn handle_interrupt_spurious_cause_is_not_ours() {
+        // Mutation killed: dropping the AR_INTR_SPURIOUS exclusion in the
+        // pending gate would ack and drain on an all-ones read.
+        let mut ring = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_SPURIOUS);
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, AR_INTR_SPURIOUS);
+
+        let mut buffer = [0u8; 256];
+        let outcome = ring
+            .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {})
+            .unwrap();
+        assert_eq!(outcome, IrqOutcome::NotOurs);
+        assert!(!mmio.writes().contains(&(AR_ISR, !0)));
+        assert_eq!(ring.stats().frames, 0);
+    }
+
+    #[test]
+    fn handle_interrupt_acks_before_draining() {
+        // Mutation killed: moving the ack after the drain would deliver
+        // the frame before AR_ISR is written; the callback records
+        // whether the ack was already visible at delivery time.
+        let mut ring = irq_ring(4, 512);
+        let mmio = std::rc::Rc::new(std::cell::RefCell::new(MockMmio::default()));
+        let mut shared = mmio.clone();
+        ring.start(&mut shared).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        mmio.borrow_mut()
+            .set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_MAC_IRQ);
+
+        let saw_ack_at_delivery = std::cell::Cell::new(false);
+        let mut buffer = [0u8; 256];
+        let outcome = ring
+            .handle_interrupt(&mut shared, &mut buffer, 8, |_, _| {
+                saw_ack_at_delivery.set(mmio.borrow().writes().contains(&(AR_ISR, !0)));
+            })
+            .unwrap();
+        assert_eq!(
+            outcome,
+            IrqOutcome::Handled(RxDrain {
+                delivered: 1,
+                processed: 1,
+                more_pending: false,
+            })
+        );
+        assert!(saw_ack_at_delivery.get(), "ack must precede the drain");
+        assert_eq!(ring.stats().frames, 1);
+    }
+
+    #[test]
+    fn handle_interrupt_rejects_a_polled_ring() {
+        // Mutation killed: removing the configuration gate would ack and
+        // drain a ring the poll loop owns (double delivery).
+        let mut ring = ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_MAC_IRQ);
+
+        let mut buffer = [0u8; 256];
+        let err = ring
+            .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {})
+            .unwrap_err();
+        assert_eq!(err, Error::RxInterruptNotEnabled);
+        assert!(!mmio.writes().contains(&(AR_ISR, !0)));
+        assert_eq!(ring.stats().frames, 0);
+        assert_eq!(ring.next, 0);
+    }
+
+    #[test]
+    fn handle_interrupt_propagates_drain_error_after_ack() {
+        // Mutations killed: swallowing the drain error, masking its byte
+        // counts, or acking only on success (no AR_ISR write on Err).
+        let mut ring = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        ring.dma_mut().short_read = true;
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_MAC_IRQ);
+
+        let mut buffer = [0u8; 256];
+        let err = ring
+            .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {})
+            .unwrap_err();
+        assert_eq!(err, Error::DmaShortRead { want: 60, got: 59 });
+        assert!(mmio.writes().contains(&(AR_ISR, !0)));
+        assert_eq!(ring.stats().dropped, 1);
     }
 }

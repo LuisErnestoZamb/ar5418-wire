@@ -63,6 +63,11 @@ pub enum Error {
     RxNotStarted,
     /// The caller's buffer cannot hold the received frame.
     RxBufferTooSmall { len: usize, capacity: usize },
+    /// The shared-IRQ handler was invoked on a ring configured for
+    /// polling ([`crate::rx::RxConfig::interrupt`] is false). Failing
+    /// closed instead of acking/draining keeps a misconfigured kernel
+    /// dispatch from double-delivering frames the poll loop also owns.
+    RxInterruptNotEnabled,
     /// The bounded RX-idle wait expired while stopping the MAC receiver.
     RxStopTimeout,
     /// The hardware revision is too old for the AR5416 PHY init path
@@ -135,6 +140,9 @@ impl fmt::Display for Error {
                 write!(f, "RX frame is {len} bytes, caller buffer is {capacity}")
             }
             Error::RxStopTimeout => f.write_str("RX did not go idle before the deadline"),
+            Error::RxInterruptNotEnabled => {
+                f.write_str("RX interrupt handler called on a polling-configured ring")
+            }
             Error::UnsupportedPhyRevision { mac_rev } => write!(
                 f,
                 "AR5416 hardware revision {mac_rev} is older than 2.2; the PHY init path needs 2.2+"

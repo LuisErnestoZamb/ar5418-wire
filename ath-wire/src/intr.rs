@@ -14,6 +14,12 @@
 //!
 //! All register addresses are the non-9340 values (`reg.h:1041-1108`); the
 //! AR5416 is never `AR_SREV_9340`.
+//!
+//! Composition for a shared IRQ line lives in
+//! [`RxRing::handle_interrupt`](crate::rx::RxRing::handle_interrupt):
+//! intrpend gate → [`ack`] → bounded RX drain. An interrupt-configured
+//! ring programs these registers in `start`/`stop`; a polled ring never
+//! touches them.
 
 use crate::platform::Mmio;
 use crate::regs::{

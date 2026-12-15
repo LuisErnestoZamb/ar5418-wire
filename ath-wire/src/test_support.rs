@@ -284,6 +284,18 @@ impl Mmio for MockMmio {
     }
 }
 
+/// `Mmio` for a shared mock, so a test callback can observe the write log
+/// at delivery time (e.g. that the ISR ack landed before the first frame).
+impl Mmio for std::rc::Rc<std::cell::RefCell<MockMmio>> {
+    fn read32(&mut self, offset: u32) -> u32 {
+        self.borrow_mut().read32(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) {
+        self.borrow_mut().write32(offset, value)
+    }
+}
+
 /// Build a valid def-EEPROM image: magic at word 0, base header at `0x100`
 /// with length 64 bytes (32 checksummed words), a valid MAC and a checksum
 /// that XORs to `0xffff`.

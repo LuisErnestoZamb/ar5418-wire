@@ -260,9 +260,22 @@ restore_chainmask`, with the board-value steps skipped when no
   (`ath9k_hw_init_interrupt_masks`, `hw.c:930-1003`, non-9300 LP path →
   [`DEFAULT_IMR`]) and `ack` (`REG_WRITE(AR_ISR, ~0)`, `hw.c:1721`) — and
   `RxConfig::interrupt` sets `AR_RxIntrReq` in `ds_ctl1` (`mac.h:519`,
-  `ar9002_mac.c:412-413`). The ISR itself lives in the kernel
+  `ar9002_mac.c:412-413`). An interrupt-configured ring programs
+  `DEFAULT_IMR` + enables interrupts in `RxRing::start` (mask before
+  IER) and kills interrupts first in `RxRing::stop`; a polled ring
+  programs neither. The shared-line composition is
+  `RxRing::handle_interrupt`: `intrpend` gate (spurious all-ones read
+  excluded → `IrqOutcome::NotOurs`, no ack, ring untouched) → `ack`
+  before draining (`REG_WRITE(AR_ISR, ~0)`, so a frame arriving
+  mid-drain re-pends) → bounded drain via `RxRing::process_isr_limited`
+  whose `RxDrain.more_pending` hands leftovers to the bounded poll
+  fallback (`process_isr` caps at `MAX_ISR_DESCRIPTORS`; `next()` in
+  task context is the same fallback for polled rings). A polling-configured
+  ring fails closed with `Error::RxInterruptNotEnabled`. The ISR
+  registration/dispatch itself lives in the kernel
   (`#![forbid(unsafe_code)]` here; issue #10 keeps the kernel-side
-  wiring open); until then F2 polls `RxRing::next()`.
+  wiring and real-hardware validation open); until the kernel calls it,
+  F2 polls `RxRing::next()`.
 - **Buffer size**: 1926 bytes (`IEEE80211_MAX_MPDU_LEN / 2`); the AR5416 has
   `ATH9K_HW_CAP_4KB_SPLITTRANS` (`hw.c:2600-2603`), so neither the buffers
   nor the descriptors need 4 KiB alignment.

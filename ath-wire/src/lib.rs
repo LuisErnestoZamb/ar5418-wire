@@ -195,8 +195,8 @@ pub use probe::{DeviceInfo, IdentityInfo, ProbeConfig, probe, probe_identity_onl
 pub use regdom::{ChannelFlags, RegDomain, RegulatoryDomain};
 pub use regs::{MacRevision, decode_srev};
 pub use rx::{
-    MAX_ISR_DESCRIPTORS, MONITOR_RX_FILTER, RxConfig, RxDrain, RxFrameInfo, RxRing, RxStats,
-    SCAN_RX_FILTER,
+    IrqOutcome, MAX_ISR_DESCRIPTORS, MONITOR_RX_FILTER, RxConfig, RxDrain, RxFrameInfo, RxRing,
+    RxStats, SCAN_RX_FILTER,
 };
 pub use scan::{BssEntry, MAX_BSS, ScanCache, ScanUpdate};
 pub use sta::{STA_ID1_HIGH_STA, program_station_mac};
