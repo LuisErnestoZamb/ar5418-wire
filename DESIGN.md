@@ -258,22 +258,30 @@ restore_chainmask`, with the board-value steps skipped when no
   (`mac.c:781-796`), `enable_interrupts` (`__ath9k_hw_enable_interrupts`,
   `mac.c:809-836`, MSI skipped), `init_interrupt_masks`
   (`ath9k_hw_init_interrupt_masks`, `hw.c:930-1003`), `ack`
-  (`REG_WRITE(AR_ISR, ~0)`, `hw.c:1721`, reset context only) and the
-  fatal-sync pair (`fatal_sync_cause`/`ack_fatal_sync`,
-  `ar9002_mac.c:50-51,176-205`) — and `RxConfig::interrupt` sets
+  (`REG_WRITE(AR_ISR, ~0)`, `hw.c:1721`, reset context only), the
+  `IntrCauses` snapshot (`ar9002_mac.c:43,50-51` — both cause registers
+  read once and classified once) and the sync pair
+  (`FATAL_SYNC_CAUSES`/`ack_sync`, `ar9002_mac.c:176-205`) — and
+  `RxConfig::interrupt` sets
   `AR_RxIntrReq` in `ds_ctl1` (`mac.h:519`, `ar9002_mac.c:412-413`). An
   interrupt-configured ring programs `RX_DRAIN_IMR` — only the RX causes
   the handler services; `DEFAULT_IMR`'s TX/BCNMISC/RXORN causes have no
   owner and stay masked — and enables interrupts in `RxRing::start` (mask
   before IER) and kills interrupts first in `RxRing::stop`; a polled ring
   programs neither. The shared-line composition is
-  `RxRing::handle_interrupt`: `intrpend` gate (spurious all-ones read
-  excluded → `IrqOutcome::NotOurs`, no ack, ring untouched) → fatal-sync
-  check (a latched `AR_INTR_SYNC_CAUSE & AR_INTR_SYNC_DEFAULT` is a PCIe
-  link failure: `kill_interrupts` silences the line, the reported bits are
-  acked and `IrqOutcome::Fatal` carries them for the kernel's chip reset —
-  upstream maps them to `ATH9K_INT_FATAL`, `ar9002_mac.c:176-198`; no
-  `AR_ISR` ack and no drain on that path) → `ack_mask` before draining
+  `RxRing::handle_interrupt`: cause snapshot + `intrpend` gate (spurious
+  all-ones read excluded → `IrqOutcome::NotOurs`, no ack, ring untouched)
+  → fatal-sync check (a latched `FATAL_SYNC_CAUSES` bit — only
+  `HOST1_FATAL`/`HOST1_PERR` and `RADM_CPL_TIMEOUT`, `ar9002_mac.c:176-198`
+  — is a PCIe link failure: `kill_interrupts` silences the line, the
+  latched causes are acked and `IrqOutcome::Fatal` carries the fatal bits
+  for the kernel's chip reset; no `AR_ISR` ack and no drain on that path)
+  → nonfatal-sync ack (the remaining `AR_INTR_SYNC_DEFAULT` causes —
+  `LOCAL_TIMEOUT` logged only upstream, `MAC_SLEEP_ACCESS`, the
+  non-timeout `RADM_CPL_*` aborts — are acked
+  (`ar9002_mac.c:199-205`) without killing the enables: sync-only passes
+  return `IrqOutcome::SyncAcked` with the line armed, and alongside async
+  RX work the ack folds into the normal pass) → `ack_mask` before draining
   (only the serviced RX causes; `AR_ISR` is write-1-to-clear, so a frame
   arriving mid-drain re-pends and unowned latched causes are not consumed)
   → bounded drain via `RxRing::process_isr_limited`

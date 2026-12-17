@@ -185,7 +185,8 @@ pub use frame::{
     FrameBuildError, ProbeRequest, ProbeResponse, ProbeResponseSink, dispatch_probe_response,
 };
 pub use intr::{
-    DEFAULT_IMR, ack, enable_interrupts, init_interrupt_masks, intrpend, kill_interrupts,
+    DEFAULT_IMR, FATAL_SYNC_CAUSES, IntrCauses, ack, enable_interrupts, init_interrupt_masks,
+    intrpend, kill_interrupts,
 };
 pub use keywrap::{KeyWrapError, MAX_KEY_DATA_LEN, unwrap as key_unwrap, wrap as key_wrap};
 pub use pci::{PciId, is_target, mem_bar_address};

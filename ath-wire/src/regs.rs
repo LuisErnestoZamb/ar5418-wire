@@ -167,8 +167,13 @@ pub const AR_INTR_SYNC_RADM_CPL_TIMEOUT: u32 = 0x0000_1000;
 pub const AR_INTR_SYNC_LOCAL_TIMEOUT: u32 = 0x0000_2000;
 /// `AR_INTR_SYNC_MAC_SLEEP_ACCESS` (`reg.h:1071` line, value 0x00020000).
 pub const AR_INTR_SYNC_MAC_SLEEP_ACCESS: u32 = 0x0002_0000;
-/// `AR_INTR_SYNC_DEFAULT` (`reg.h:1071-1080`): the fatal/error sync causes
-/// enabled by default.
+/// `AR_INTR_SYNC_DEFAULT` (`reg.h:1071-1080`): the sync causes upstream
+/// enables and acks by default — `mac.c:809-836` programs both
+/// `AR_INTR_SYNC_ENABLE` and `AR_INTR_SYNC_MASK` with it and
+/// `ar9002_mac.c:50-51,199-205` masks and acks the cause register with it.
+/// Not a fatal-only mask: only `HOST1_FATAL`/`HOST1_PERR`/`RADM_CPL_TIMEOUT`
+/// map to `ATH9K_INT_FATAL` (`ar9002_mac.c:176-198`); `LOCAL_TIMEOUT` is
+/// only logged and the remaining bits are acked without a reset.
 pub const AR_INTR_SYNC_DEFAULT: u32 = AR_INTR_SYNC_HOST1_FATAL
     | AR_INTR_SYNC_HOST1_PERR
     | AR_INTR_SYNC_RADM_CPL_EP

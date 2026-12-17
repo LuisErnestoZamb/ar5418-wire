@@ -27,8 +27,8 @@
 //! ## Interrupt-driven RX and the bounded poll fallback
 //!
 //! The primary path is interrupt-driven: the kernel ISR enters through
-//! [`RxRing::handle_interrupt`] (shared-line gate, fatal-sync check, ack,
-//! then drain) and
+//! [`RxRing::handle_interrupt`] (shared-line gate, fatal-sync check,
+//! nonfatal-sync ack, RX ack, then drain) and
 //! drains the ring through [`RxRing::process_isr_limited`] (or
 //! [`RxRing::process_isr`]), which processes at most a caller-supplied
 //! descriptor budget and reports
@@ -44,8 +44,8 @@
 use crate::ani::ATH_DEFAULT_NOISE_FLOOR;
 use crate::error::Error;
 use crate::intr::{
-    RX_DRAIN_IMR, ack_fatal_sync, ack_mask, enable_interrupts, fatal_sync_cause,
-    init_interrupt_masks, intrpend, kill_interrupts,
+    IntrCauses, RX_DRAIN_IMR, ack_mask, ack_sync, enable_interrupts, init_interrupt_masks,
+    kill_interrupts,
 };
 use crate::platform::{Delay, DmaDir, Mmio, RxDma};
 use crate::regs::{
@@ -219,21 +219,39 @@ pub enum IrqOutcome {
     /// so the kernel can return "not handled" to the IRQ dispatcher.
     NotOurs,
     /// This chip raised the interrupt: the serviced RX causes were acked
-    /// first, then the ring was drained within the caller's budget.
+    /// first, then the ring was drained within the caller's budget. Any
+    /// non-fatal sync cause latched alongside the async MAC_IRQ was acked
+    /// in the same pass (`ar9002_mac.c:199-205`) without silencing the
+    /// line — exactly how upstream folds sync causes into the normal
+    /// interrupt pass.
     Handled(RxDrain),
-    /// This chip latched a fatal synchronous cause —
-    /// `AR_INTR_SYNC_CAUSE & AR_INTR_SYNC_DEFAULT` (`ar9002_mac.c:50-51`):
-    /// a PCIe link failure, not RX work. Upstream maps
-    /// `AR_INTR_SYNC_HOST1_FATAL`/`_PERR` to `ATH9K_INT_FATAL`, the
-    /// chip-reset signal (`ar9002_mac.c:176-190`), and
-    /// `AR_INTR_SYNC_RADM_CPL_TIMEOUT` likewise (`ar9002_mac.c:192-198`).
-    /// The handler killed every interrupt enable
-    /// ([`kill_interrupts`](crate::intr::kill_interrupts)) and acked the
-    /// reported bits (`ar9002_mac.c:204-205`), so the latched cause can
-    /// neither re-assert the line nor reach a second empty `Handled`. No
-    /// `AR_ISR` ack and no drain ran on this path. `cause` carries the
-    /// acked bits. The caller must reset the chip — deciding to reset
-    /// stays with the kernel, which owns the chip, exactly as for
+    /// This chip latched only non-fatal synchronous causes —
+    /// [`AR_INTR_SYNC_DEFAULT`](crate::regs::AR_INTR_SYNC_DEFAULT) bits
+    /// outside [`FATAL_SYNC_CAUSES`](crate::intr::FATAL_SYNC_CAUSES):
+    /// `AR_INTR_SYNC_LOCAL_TIMEOUT` (logged only upstream,
+    /// `ar9002_mac.c:199-202`), `AR_INTR_SYNC_MAC_SLEEP_ACCESS` and the
+    /// non-timeout `RADM_CPL_*` aborts. They were acked
+    /// (`ar9002_mac.c:204-205`) **without** killing the interrupt
+    /// enables and without an `AR_ISR` ack or a drain (no async MAC_IRQ
+    /// was pending alongside); the line stays armed for the next
+    /// interrupt. `cause` carries the acked bits.
+    SyncAcked { cause: u32 },
+    /// This chip latched a fatal synchronous cause — a
+    /// [`FATAL_SYNC_CAUSES`](crate::intr::FATAL_SYNC_CAUSES) bit
+    /// (`ar9002_mac.c:176-198`): a PCIe link failure, not RX work.
+    /// Upstream maps `AR_INTR_SYNC_HOST1_FATAL`/`_PERR` to
+    /// `ATH9K_INT_FATAL`, the chip-reset signal (`ar9002_mac.c:176-190`),
+    /// and `AR_INTR_SYNC_RADM_CPL_TIMEOUT` likewise
+    /// (`ar9002_mac.c:192-198`). The handler killed every interrupt
+    /// enable ([`kill_interrupts`](crate::intr::kill_interrupts)) and
+    /// acked the latched causes (`ar9002_mac.c:204-205`), so the latched
+    /// cause can neither re-assert the line nor reach a second empty
+    /// `Handled`. No `AR_ISR` ack and no drain ran on this path. `cause`
+    /// carries only the fatal bits — the acked write also consumed any
+    /// non-fatal bits latched alongside, as upstream's single
+    /// `AR_INTR_SYNC_CAUSE_CLR` write acks the whole masked read. The
+    /// caller must reset the chip — deciding to reset stays with the
+    /// kernel, which owns the chip, exactly as for
     /// [`Error::MacStuck`](crate::error::Error::MacStuck).
     Fatal { cause: u32 },
 }
@@ -751,23 +769,38 @@ impl<R: RxDma> RxRing<R> {
     ///    [`RxRing::start`] has not run fails with [`Error::RxNotStarted`],
     ///    so the handler never probes or acks interrupt state its `start`
     ///    sequence never programmed.
-    /// 2. [`intrpend`](crate::intr::intrpend) (`ath9k_hw_intrpend`,
-    ///    `mac.c:758-779`) reads the async/sync causes, excluding the
-    ///    spurious all-ones read. No pending cause ⇒
+    /// 2. One cause snapshot ([`IntrCauses::read`](crate::intr::IntrCauses::read))
+    ///    — the same async/sync pair `ar9002_hw_get_isr` reads per pass
+    ///    (`ar9002_mac.c:43,50-51`) — classified once through
+    ///    [`IntrCauses::pending`](crate::intr::IntrCauses::pending), the
+    ///    snapshot form of `ath9k_hw_intrpend` (`mac.c:758-779`), spurious
+    ///    all-ones reads excluded. No pending cause ⇒
     ///    [`IrqOutcome::NotOurs`]: **no ack, no drain, ring untouched**
     ///    (the line belongs to another device, or fired spuriously).
-    /// 3. The fatal-sync check:
-    ///    [`fatal_sync_cause`](crate::intr::fatal_sync_cause) masks
-    ///    `AR_INTR_SYNC_CAUSE` to [`AR_INTR_SYNC_DEFAULT`]
-    ///    (`ar9002_mac.c:50-51`); a non-zero result is a PCIe link failure,
-    ///    not RX work. Upstream maps it to `ATH9K_INT_FATAL` — the
-    ///    chip-reset signal (`ar9002_mac.c:176-198`). The handler kills the
-    ///    interrupts (so the latched cause cannot re-assert the line) and
-    ///    acks the reported bits (`ar9002_mac.c:204-205`), then returns
-    ///    [`IrqOutcome::Fatal`] carrying them; no `AR_ISR` ack and no drain
-    ///    run on this path. Deciding to reset stays with the kernel, which
-    ///    owns the chip.
-    /// 4. [`ack_mask`](crate::intr::ack_mask) writes the serviced RX causes
+    ///    Classifying the snapshot (never a re-read) is what keeps an
+    ///    all-ones sync read from fabricating a fatal cause after a real
+    ///    `AR_INTR_MAC_IRQ` passed the gate.
+    /// 3. The fatal-sync check: [`IntrCauses::fatal_sync`] keeps only the
+    ///    [`FATAL_SYNC_CAUSES`](crate::intr::FATAL_SYNC_CAUSES) subset of
+    ///    the latched causes — exactly the bits upstream maps to
+    ///    `ATH9K_INT_FATAL`, the chip-reset signal
+    ///    (`ar9002_mac.c:176-198`): `HOST1_FATAL`/`HOST1_PERR`
+    ///    (`:176-190`) and `RADM_CPL_TIMEOUT` (`:192-198`). A non-zero
+    ///    result is a PCIe link failure, not RX work. The handler kills
+    ///    the interrupts (so the latched cause cannot re-assert the line)
+    ///    and acks the latched causes (`ar9002_mac.c:204-205`), then
+    ///    returns [`IrqOutcome::Fatal`] carrying only the fatal bits; no
+    ///    `AR_ISR` ack and no drain run on this path. Deciding to reset
+    ///    stays with the kernel, which owns the chip.
+    /// 4. The non-fatal sync causes (`LOCAL_TIMEOUT`, `MAC_SLEEP_ACCESS`,
+    ///    the remaining `RADM_CPL_*` aborts) are acked
+    ///    (`ar9002_mac.c:199-205`) **without** silencing the line:
+    ///    upstream only logs a local timeout and acks the rest with the
+    ///    same `AR_INTR_SYNC_CAUSE_CLR` write, keeping interrupts live.
+    ///    With no async MAC_IRQ pending the handler returns
+    ///    [`IrqOutcome::SyncAcked`] here; otherwise the ack rides along
+    ///    and the pass continues into RX service.
+    /// 5. [`ack_mask`](crate::intr::ack_mask) writes the serviced RX causes
     ///    ([`RX_DRAIN_IMR`](crate::intr::RX_DRAIN_IMR)) to the
     ///    write-1-to-clear `AR_ISR` *before* the drain, so a frame that
     ///    arrives while draining re-pends its cause instead of being
@@ -775,7 +808,7 @@ impl<R: RxDma> RxRing<R> {
     ///    beacon-misc, `RXORN`) stay pending on the cause register — a
     ///    full-register `~0` ack would consume them without an owner
     ///    handling them.
-    /// 5. The ring drains via
+    /// 6. The ring drains via
     ///    [`process_isr_limited`](RxRing::process_isr_limited); its
     ///    [`RxDrain::more_pending`] tells the kernel whether leftovers
     ///    remain for the bounded poll fallback.
@@ -805,22 +838,48 @@ impl<R: RxDma> RxRing<R> {
         if !self.started {
             return Err(Error::RxNotStarted);
         }
-        if !intrpend(mmio) {
+        // One snapshot of the async/sync cause registers, classified once:
+        // re-reading between the pending gate and the fatal check could
+        // observe different latched state — e.g. an all-ones spurious read
+        // after a real `AR_INTR_MAC_IRQ` (which short-circuits the pending
+        // probe without ever reading the sync register) would fabricate
+        // fatal causes out of bits that never latched.
+        let causes = IntrCauses::read(mmio);
+        if !causes.pending() {
             return Ok(IrqOutcome::NotOurs);
         }
         // A latched fatal sync cause is a PCIe link failure, not RX work:
-        // `ath9k_hw_get_isr` maps it to `ATH9K_INT_FATAL`, the chip-reset
-        // signal (`ar9002_mac.c:176-198`). Without this check the latched
-        // cause kept `intrpend` true while the handler only ever acked and
+        // upstream maps only `HOST1_FATAL`/`HOST1_PERR` and
+        // `RADM_CPL_TIMEOUT` to `ATH9K_INT_FATAL`, the chip-reset signal
+        // (`ar9002_mac.c:176-198`). Without this check the latched cause
+        // kept the pending gate true while the handler only ever acked and
         // drained RX — an empty `Handled` every time the line fired, with
         // the reset signal silently suppressed. The line is silenced first
-        // (`kill_interrupts`), then the reported bits are acked, so even a
-        // kernel that ignores this outcome cannot get a storm.
-        let sync = fatal_sync_cause(mmio);
-        if sync != 0 {
+        // (`kill_interrupts`), then the latched causes are acked, so even
+        // a kernel that ignores this outcome cannot get a storm. The
+        // non-fatal bits latched alongside ride in the same ack write,
+        // as upstream's single `AR_INTR_SYNC_CAUSE_CLR` write acks the
+        // whole masked read (`ar9002_mac.c:204-205`).
+        let fatal = causes.fatal_sync();
+        if fatal != 0 {
             kill_interrupts(mmio);
-            ack_fatal_sync(mmio, sync);
-            return Ok(IrqOutcome::Fatal { cause: sync });
+            ack_sync(mmio, fatal | causes.nonfatal_sync());
+            return Ok(IrqOutcome::Fatal { cause: fatal });
+        }
+        // The remaining DEFAULT causes (`LOCAL_TIMEOUT`, `MAC_SLEEP_ACCESS`
+        // and the non-timeout `RADM_CPL_*` aborts) are acked without
+        // silencing the line (`ar9002_mac.c:199-205`): upstream only logs
+        // a local timeout and acks the rest with the same write, keeping
+        // interrupts live. Killing the enables here would brick a working
+        // device until an external reset. With no async MAC_IRQ pending
+        // there is no RX work to fold the ack into — report it and leave
+        // the line armed.
+        let nonfatal = causes.nonfatal_sync();
+        if nonfatal != 0 {
+            ack_sync(mmio, nonfatal);
+            if !causes.async_pending() {
+                return Ok(IrqOutcome::SyncAcked { cause: nonfatal });
+            }
         }
         // Ack only the serviced RX causes: `AR_ISR` is write-1-to-clear,
         // so a latched TX/beacon-misc/RXORN cause is left pending instead
@@ -848,12 +907,15 @@ fn bump(counter: &mut u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::intr::{DEFAULT_IMR, RX_DRAIN_IMR};
+    use crate::intr::{DEFAULT_IMR, FATAL_SYNC_CAUSES, RX_DRAIN_IMR};
     use crate::regs::{
         AR_IER, AR_IER_DISABLE, AR_IER_ENABLE, AR_IMR, AR_IMR_BCNMISC, AR_IMR_RXORN, AR_IMR_TXERR,
         AR_IMR_TXOK, AR_IMR_TXURN, AR_INTR_ASYNC_CAUSE, AR_INTR_ASYNC_ENABLE, AR_INTR_MAC_IRQ,
         AR_INTR_SPURIOUS, AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_DEFAULT, AR_INTR_SYNC_ENABLE,
-        AR_INTR_SYNC_HOST1_FATAL, AR_ISR,
+        AR_INTR_SYNC_HOST1_FATAL, AR_INTR_SYNC_HOST1_PERR, AR_INTR_SYNC_LOCAL_TIMEOUT,
+        AR_INTR_SYNC_MAC_SLEEP_ACCESS, AR_INTR_SYNC_RADM_CPL_DLLP_ABORT,
+        AR_INTR_SYNC_RADM_CPL_ECRC_ERR, AR_INTR_SYNC_RADM_CPL_EP, AR_INTR_SYNC_RADM_CPL_TIMEOUT,
+        AR_INTR_SYNC_RADM_CPL_TLP_ABORT, AR_ISR,
     };
     use crate::test_support::{MockDelay, MockDma, MockMmio};
     use std::vec;
@@ -2085,5 +2147,214 @@ mod tests {
         );
         assert_eq!(ring.stats().frames, 0);
         assert!(!mmio.writes().contains(&(AR_ISR, RX_DRAIN_IMR)));
+    }
+
+    #[test]
+    fn every_sync_default_bit_takes_its_upstream_path() {
+        // Regression (cross-review): the old fatal check treated every
+        // AR_INTR_SYNC_DEFAULT bit as fatal. ar9002_mac.c:173-206 keeps
+        // interrupts alive for LOCAL_TIMEOUT (logged only, :199-202),
+        // MAC_SLEEP_ACCESS and the non-timeout RADM_CPL_* aborts, and
+        // resets only for HOST1_FATAL/HOST1_PERR (:176-190) and
+        // RADM_CPL_TIMEOUT (:192-198). Each of the nine DEFAULT bits must
+        // take its own path, with its own register sequence.
+        let bits = [
+            AR_INTR_SYNC_HOST1_FATAL,
+            AR_INTR_SYNC_HOST1_PERR,
+            AR_INTR_SYNC_RADM_CPL_EP,
+            AR_INTR_SYNC_RADM_CPL_DLLP_ABORT,
+            AR_INTR_SYNC_RADM_CPL_TLP_ABORT,
+            AR_INTR_SYNC_RADM_CPL_ECRC_ERR,
+            AR_INTR_SYNC_RADM_CPL_TIMEOUT,
+            AR_INTR_SYNC_LOCAL_TIMEOUT,
+            AR_INTR_SYNC_MAC_SLEEP_ACCESS,
+        ];
+        let mut covered = 0;
+        for bit in bits {
+            covered |= bit;
+            let fatal = bit & FATAL_SYNC_CAUSES != 0;
+            let mut ring = irq_ring(4, 512);
+            let mut mmio = MockMmio::default();
+            ring.start(&mut mmio).unwrap();
+            let mark = mmio.writes().len();
+            mmio.set_reg(AR_INTR_ASYNC_CAUSE, 0);
+            mmio.set_reg(AR_INTR_SYNC_CAUSE, bit);
+
+            let mut buffer = [0u8; 256];
+            let outcome = ring
+                .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {})
+                .unwrap();
+            let writes = &mmio.writes()[mark..];
+            assert_eq!(ring.stats().frames, 0, "bit {bit:#x}: no RX work ran");
+            assert_eq!(ring.next, 0, "bit {bit:#x}: the ring was not drained");
+            if fatal {
+                // Chip-reset signal: the line is silenced first, then the
+                // latched cause is acked
+                // (`ar9002_mac.c:176-198,204-205`); no AR_ISR ack, no drain.
+                assert_eq!(outcome, IrqOutcome::Fatal { cause: bit }, "bit {bit:#x}");
+                assert!(writes.contains(&(AR_IER, AR_IER_DISABLE)), "bit {bit:#x}");
+                assert!(writes.contains(&(AR_INTR_ASYNC_ENABLE, 0)), "bit {bit:#x}");
+                assert!(writes.contains(&(AR_INTR_SYNC_ENABLE, 0)), "bit {bit:#x}");
+                assert!(writes.contains(&(AR_INTR_SYNC_CAUSE, bit)), "bit {bit:#x}");
+                let kill_at = writes
+                    .iter()
+                    .position(|w| *w == (AR_IER, AR_IER_DISABLE))
+                    .unwrap();
+                let ack_at = writes
+                    .iter()
+                    .position(|w| *w == (AR_INTR_SYNC_CAUSE, bit))
+                    .unwrap();
+                assert!(kill_at < ack_at, "bit {bit:#x}: the line is silenced first");
+                assert!(
+                    !writes.iter().any(|(offset, _)| *offset == AR_ISR),
+                    "bit {bit:#x}: no RX ack on the fatal path"
+                );
+            } else {
+                // Acked while the line stays armed
+                // (`ar9002_mac.c:199-205`): no enable write, no AR_ISR ack.
+                assert_eq!(
+                    outcome,
+                    IrqOutcome::SyncAcked { cause: bit },
+                    "bit {bit:#x}"
+                );
+                assert!(writes.contains(&(AR_INTR_SYNC_CAUSE, bit)), "bit {bit:#x}");
+                assert!(!writes.contains(&(AR_IER, AR_IER_DISABLE)), "bit {bit:#x}");
+                assert!(!writes.contains(&(AR_INTR_ASYNC_ENABLE, 0)), "bit {bit:#x}");
+                assert!(!writes.contains(&(AR_INTR_SYNC_ENABLE, 0)), "bit {bit:#x}");
+                assert!(
+                    !writes.iter().any(|(offset, _)| *offset == AR_ISR),
+                    "bit {bit:#x}: no RX ack on the nonfatal path"
+                );
+            }
+        }
+        // Every DEFAULT bit was exercised — none can fall through the
+        // fatal/nonfatal split unhandled.
+        assert_eq!(covered, AR_INTR_SYNC_DEFAULT);
+    }
+
+    #[test]
+    fn handle_interrupt_acks_a_nonfatal_sync_cause_without_silencing_the_line() {
+        // Regression (cross-review): a non-fatal DEFAULT cause such as
+        // AR_INTR_SYNC_LOCAL_TIMEOUT used to reach the fatal path (the old
+        // check treated any DEFAULT bit as fatal) and killed the interrupt
+        // enables — bricking a working device until an external reset.
+        // Upstream only logs a local timeout and acks it
+        // (`ar9002_mac.c:199-205`) while interrupts keep running.
+        let mut ring = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        let mark = mmio.writes().len();
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, 0);
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_LOCAL_TIMEOUT);
+
+        let mut buffer = [0u8; 256];
+        let outcome = ring
+            .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {
+                unreachable!("no RX work was pending")
+            })
+            .unwrap();
+        assert_eq!(
+            outcome,
+            IrqOutcome::SyncAcked {
+                cause: AR_INTR_SYNC_LOCAL_TIMEOUT
+            }
+        );
+        let writes = &mmio.writes()[mark..];
+        // Acked on the cause register, read-back present.
+        assert!(writes.contains(&(AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_LOCAL_TIMEOUT)));
+        assert!(mmio.read_log.contains(&AR_INTR_SYNC_CAUSE));
+        // The line stays armed: no interrupt enable was touched.
+        assert!(!writes.contains(&(AR_IER, AR_IER_DISABLE)));
+        assert!(!writes.contains(&(AR_INTR_ASYNC_ENABLE, 0)));
+        assert!(!writes.contains(&(AR_INTR_SYNC_ENABLE, 0)));
+        // No RX ack, no drain.
+        assert!(!writes.iter().any(|(offset, _)| *offset == AR_ISR));
+        assert_eq!(ring.stats().frames, 0);
+        assert_eq!(ring.next, 0);
+    }
+
+    #[test]
+    fn handle_interrupt_does_not_fabricate_fatal_from_a_spurious_sync_read() {
+        // Regression (cross-review): the old pending probe short-circuited
+        // on the async MAC_IRQ without reading the sync register, and the
+        // fatal check then read `AR_INTR_SYNC_CAUSE` fresh — an all-ones
+        // spurious read masked to the DEFAULT bits fabricated a fatal
+        // cause, killed the interrupts and acked never-latched causes.
+        // The snapshot is read once and classified once: a spurious sync
+        // read carries no latched cause, so the pass services the real
+        // async RX work and touches no sync register.
+        let mut ring = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        let mark = mmio.writes().len();
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_MAC_IRQ);
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, AR_INTR_SPURIOUS);
+
+        let mut buffer = [0u8; 256];
+        let outcome = ring
+            .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {})
+            .unwrap();
+        assert_eq!(
+            outcome,
+            IrqOutcome::Handled(RxDrain {
+                delivered: 1,
+                processed: 1,
+                more_pending: false,
+            })
+        );
+        let writes = &mmio.writes()[mark..];
+        // Not fatal: no interrupt enable was touched.
+        assert!(!writes.contains(&(AR_IER, AR_IER_DISABLE)));
+        assert!(!writes.contains(&(AR_INTR_ASYNC_ENABLE, 0)));
+        assert!(!writes.contains(&(AR_INTR_SYNC_ENABLE, 0)));
+        // No sync cause was acked — nothing latched.
+        assert!(
+            !writes
+                .iter()
+                .any(|(offset, _)| *offset == AR_INTR_SYNC_CAUSE)
+        );
+        // The real RX work proceeded.
+        assert!(writes.contains(&(AR_ISR, RX_DRAIN_IMR)));
+        assert_eq!(ring.stats().frames, 1);
+    }
+
+    #[test]
+    fn handle_interrupt_acks_a_nonfatal_sync_cause_alongside_rx_work() {
+        // A non-fatal sync cause latched with a real frame pending folds
+        // into the normal pass, exactly as upstream's single get_isr call
+        // handles both (`ar9002_mac.c:50-51,199-205`): the sync causes are
+        // acked, the RX causes are acked and the ring drains — no
+        // interrupt kill, and `Handled` (not `SyncAcked`, which is the
+        // sync-only outcome).
+        let mut ring = irq_ring(4, 512);
+        let mut mmio = MockMmio::default();
+        ring.start(&mut mmio).unwrap();
+        ring.dma_mut()
+            .inject_frame(0, &frame(60), 0x0B, 0xB0, 0x1111_1111);
+        let mark = mmio.writes().len();
+        mmio.set_reg(AR_INTR_ASYNC_CAUSE, AR_INTR_MAC_IRQ);
+        mmio.set_reg(AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_MAC_SLEEP_ACCESS);
+
+        let mut buffer = [0u8; 256];
+        let outcome = ring
+            .handle_interrupt(&mut mmio, &mut buffer, 8, |_, _| {})
+            .unwrap();
+        assert_eq!(
+            outcome,
+            IrqOutcome::Handled(RxDrain {
+                delivered: 1,
+                processed: 1,
+                more_pending: false,
+            })
+        );
+        let writes = &mmio.writes()[mark..];
+        assert!(writes.contains(&(AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_MAC_SLEEP_ACCESS)));
+        assert!(writes.contains(&(AR_ISR, RX_DRAIN_IMR)));
+        assert!(!writes.contains(&(AR_IER, AR_IER_DISABLE)));
+        assert!(!writes.contains(&(AR_INTR_ASYNC_ENABLE, 0)));
+        assert!(!writes.contains(&(AR_INTR_SYNC_ENABLE, 0)));
+        assert_eq!(ring.stats().frames, 1);
     }
 }
