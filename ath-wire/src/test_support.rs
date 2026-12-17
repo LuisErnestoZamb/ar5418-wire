@@ -266,6 +266,15 @@ impl Mmio for MockMmio {
                     self.cr |= AR_CR_RXE;
                 }
             }
+            // `AR_INTR_SYNC_CAUSE` is write-1-to-clear: read and clear
+            // share the address (`reg.h:1041-1042`), `hw.c:988` clears all
+            // latched causes with an all-ones write and `ath9k_hw_get_isr`
+            // acks exactly the reported causes (`ar9002_mac.c:204-205`).
+            // Written bits clear; latched bits outside the write stay.
+            AR_INTR_SYNC_CAUSE => {
+                let latched = self.regs.get(&AR_INTR_SYNC_CAUSE).copied().unwrap_or(0);
+                self.regs.insert(AR_INTR_SYNC_CAUSE, latched & !value);
+            }
             _ => {
                 // The hardware clears the AGC calibration request
                 // (`ar9002_calib.c:869-872`) and the noise-floor calibration

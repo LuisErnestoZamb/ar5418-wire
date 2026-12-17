@@ -19,9 +19,11 @@
 //! Composition for a shared IRQ line lives in
 //! [`RxRing::handle_interrupt`](crate::rx::RxRing::handle_interrupt):
 //! fail-closed entry gates (polled or unstarted rings error out before any
-//! register is touched) → intrpend gate → [`ack`] → bounded RX drain. An
-//! interrupt-configured ring programs these registers in `start`/`stop`; a
-//! polled ring never touches them.
+//! register is touched) → intrpend gate → fatal-sync check (a latched
+//! PCIe-fatal cause silences the line and reports
+//! [`IrqOutcome::Fatal`](crate::rx::IrqOutcome::Fatal)) → masked RX ack →
+//! bounded RX drain. An interrupt-configured ring programs these registers
+//! in `start`/`stop`; a polled ring never touches them.
 
 use crate::platform::Mmio;
 use crate::regs::{
@@ -44,11 +46,18 @@ pub const DEFAULT_IMR: u32 = AR_IMR_TXERR
     | AR_IMR_RXOK
     | AR_IMR_TXOK;
 
-/// The [`DEFAULT_IMR`] subset the RX-only ISR path actually services
+/// The operational RX mask the RX-only ISR path services
 /// ([`crate::rx::RxRing::handle_interrupt`]): the receive causes whose
 /// completed descriptor the bounded drain consumes — `AR_IMR_RXOK` and
 /// `AR_IMR_RXDESC` (frames waiting in the ring) plus `AR_IMR_RXERR` (the
 /// errored descriptor is consumed and counted by the same drain).
+///
+/// This is not a subset of [`DEFAULT_IMR`]: `AR_IMR_RXDESC` is not part of
+/// the upstream default (`hw.c:935-963` does not set it on the non-9300 LP
+/// path, whose ring is polled). It is added here because this driver's
+/// interrupt-configured ring sets `AR_RxIntrReq` on every descriptor
+/// ([`crate::rx::RxConfig::interrupt`]), so a completed frame raises the
+/// RXDESC cause.
 ///
 /// [`DEFAULT_IMR`] also unmasks the TX causes, `AR_IMR_BCNMISC` and
 /// `AR_IMR_RXORN`; this handler reports none of those, so programming them
@@ -73,6 +82,19 @@ pub fn intrpend<M: Mmio>(mmio: &mut M) -> bool {
     }
     let sync_cause = mmio.read32(AR_INTR_SYNC_CAUSE);
     (sync_cause & AR_INTR_SYNC_DEFAULT) != 0 && sync_cause != AR_INTR_SPURIOUS
+}
+
+/// The fatal synchronous causes currently latched in `AR_INTR_SYNC_CAUSE`
+/// (`reg.h:1041`): the cause register masked to [`AR_INTR_SYNC_DEFAULT`],
+/// the value upstream's `ath9k_hw_get_isr` derives (`ar9002_mac.c:50-51`).
+/// A non-zero result is a PCIe link failure, not RX work — upstream maps
+/// `AR_INTR_SYNC_HOST1_FATAL`/`_PERR` to `ATH9K_INT_FATAL`, the chip-reset
+/// signal (`ar9002_mac.c:176-190`), and `AR_INTR_SYNC_RADM_CPL_TIMEOUT`
+/// likewise (`ar9002_mac.c:192-198`). The register latches until written,
+/// so a second read inside one interrupt observes the same state
+/// [`intrpend`] saw.
+pub fn fatal_sync_cause<M: Mmio>(mmio: &mut M) -> u32 {
+    mmio.read32(AR_INTR_SYNC_CAUSE) & AR_INTR_SYNC_DEFAULT
 }
 
 /// `ath9k_hw_kill_interrupts` (`mac.c:781-796`): disable the interrupt
@@ -125,17 +147,35 @@ pub fn ack<M: Mmio>(mmio: &mut M) {
 }
 
 /// Ack exactly the pending causes in `mask`: `AR_ISR` is
-/// write-1-to-clear (`reg.h:179`), so only the written bits clear. A latched
-/// cause outside `mask` (e.g. a TX bit) stays pending on the cause register
-/// and re-raises the line, so an owner that does not exist yet cannot lose
-/// its interrupt — it just is not silently consumed either.
+/// write-1-to-clear (`reg.h:179`), so only the written bits clear. A
+/// latched cause outside `mask` (e.g. a TX bit) survives on the cause
+/// register — it is not silently consumed. Whether it re-raises the line
+/// is decided by its own `AR_IMR` mask bit, not by this write: with
+/// [`RX_DRAIN_IMR`] programmed, the TX/`BCNMISC`/`RXORN` causes are masked,
+/// so their latched bits neither fire now nor re-raise until an owner
+/// unmasks them; a cause whose mask bit is set re-raises as soon as the
+/// handler returns.
 pub fn ack_mask<M: Mmio>(mmio: &mut M, mask: u32) {
     mmio.write32(AR_ISR, mask);
+}
+
+/// Ack exactly the fatal synchronous causes in `mask`:
+/// `REG_WRITE(ah, AR_INTR_SYNC_CAUSE_CLR(ah), sync_cause)` plus the
+/// defensive read-back (`ar9002_mac.c:204-205`). Read and clear share the
+/// address (`reg.h:1041-1042`) and the register is write-1-to-clear, so
+/// only the reported bits are consumed — the caller carries them to the
+/// kernel in [`IrqOutcome::Fatal`](crate::rx::IrqOutcome::Fatal) first.
+/// Bits outside [`AR_INTR_SYNC_DEFAULT`] (e.g. `AR_INTR_SYNC_RTC_IRQ`) are
+/// never enabled by this crate and stay latched.
+pub fn ack_fatal_sync<M: Mmio>(mmio: &mut M, mask: u32) {
+    mmio.write32(AR_INTR_SYNC_CAUSE, mask);
+    let _ = mmio.read32(AR_INTR_SYNC_CAUSE);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::regs::AR_INTR_SYNC_HOST1_FATAL;
     use crate::test_support::MockMmio;
 
     #[test]
@@ -269,5 +309,38 @@ mod tests {
         // reg.h:1071-1080
         assert_eq!(AR_INTR_SYNC_DEFAULT, 0x0002_3F60);
         assert_eq!(AR_INTR_SYNC_DEFAULT & 0x1, 0); // RTC_IRQ not included
+    }
+
+    #[test]
+    fn fatal_sync_cause_masks_the_latched_cause_to_the_default_bits() {
+        // `ath9k_hw_get_isr` (`ar9002_mac.c:50-51`): the cause register is
+        // read masked to AR_INTR_SYNC_DEFAULT, so a non-fatal latched bit
+        // (RTC_IRQ) is never reported as the fatal cause set.
+        let mut mmio = MockMmio::default();
+        assert_eq!(fatal_sync_cause(&mut mmio), 0);
+        mmio.set_reg(
+            AR_INTR_SYNC_CAUSE,
+            AR_INTR_SYNC_HOST1_FATAL | 0x1, // 0x1 = AR_INTR_SYNC_RTC_IRQ
+        );
+        assert_eq!(fatal_sync_cause(&mut mmio), AR_INTR_SYNC_HOST1_FATAL);
+    }
+
+    #[test]
+    fn ack_fatal_sync_writes_the_reported_bits_and_reads_back() {
+        // `ar9002_mac.c:204-205`: the ack writes the reported cause value
+        // and reads the register back. Write-1-to-clear consumes only the
+        // written bits, so the non-DEFAULT bit stays latched.
+        let mut mmio = MockMmio::default();
+        mmio.set_reg(
+            AR_INTR_SYNC_CAUSE,
+            AR_INTR_SYNC_HOST1_FATAL | 0x1, // 0x1 = AR_INTR_SYNC_RTC_IRQ
+        );
+        ack_fatal_sync(&mut mmio, AR_INTR_SYNC_HOST1_FATAL);
+        assert!(
+            mmio.writes()
+                .contains(&(AR_INTR_SYNC_CAUSE, AR_INTR_SYNC_HOST1_FATAL))
+        );
+        // The read-back upstream performs (`ar9002_mac.c:205`).
+        assert!(mmio.read_log.contains(&AR_INTR_SYNC_CAUSE));
     }
 }
