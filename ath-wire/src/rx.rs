@@ -704,18 +704,20 @@ impl<R: RxDma> RxRing<R> {
     /// Process available frames in ISR context, bounded by
     /// [`MAX_ISR_DESCRIPTORS`].
     ///
-    /// Compatibility wrapper over [`RxRing::process_isr_limited`]: it
-    /// returns only the delivered count, so it cannot report leftover
-    /// work — callers that need `more_pending` for the bounded poll
-    /// fallback should use the limited form. Semantics are otherwise
-    /// identical: no allocation, no locks, same recycle path as polling.
-    pub fn process_isr<F>(&mut self, buffer: &mut [u8], f: F) -> Result<usize, Error>
+    /// [`RxRing::process_isr_limited`] at the crate's default budget,
+    /// returning the full [`RxDrain`]. The continuation signal must
+    /// survive: after an acknowledged burst of [`MAX_ISR_DESCRIPTORS`]
+    /// descriptors, [`RxDrain::more_pending`] true means completed
+    /// descriptors are still in the ring and no further interrupt is
+    /// guaranteed for them — the caller must run the bounded poll
+    /// fallback (see the module docs). Returning only a frame count
+    /// discarded exactly that signal. Semantics are otherwise identical:
+    /// no allocation, no locks, same recycle path as polling.
+    pub fn process_isr<F>(&mut self, buffer: &mut [u8], f: F) -> Result<RxDrain, Error>
     where
         F: FnMut(RxFrameInfo, &[u8]),
     {
-        Ok(self
-            .process_isr_limited(buffer, MAX_ISR_DESCRIPTORS, f)?
-            .delivered)
+        self.process_isr_limited(buffer, MAX_ISR_DESCRIPTORS, f)
     }
 
     /// Shared-IRQ entry point: gate on this chip's pending causes, ack,
@@ -1306,13 +1308,14 @@ mod tests {
 
         let mut buffer = [0u8; 256];
         let mut delivered = Vec::new();
-        let count = ring
+        let drain = ring
             .process_isr(&mut buffer, |info, _data| {
                 delivered.push((info.len, info.rate, info.tsf, info.len));
             })
             .unwrap();
 
-        assert_eq!(count, 3);
+        assert_eq!(drain.delivered, 3);
+        assert!(!drain.more_pending, "the ring is empty after the drain");
         assert_eq!(delivered.len(), 3);
         assert_eq!(delivered[0], (60, 0x0B, 0x1111_1111, 60));
         assert_eq!(delivered[1], (80, 0x12, 0x2222_2222, 80));
@@ -1339,13 +1342,14 @@ mod tests {
 
         let mut buffer = [0u8; 256];
         let mut delivered = Vec::new();
-        let count = ring
+        let drain = ring
             .process_isr(&mut buffer, |info, _data| {
                 delivered.push((info.len, info.rate));
             })
             .unwrap();
 
-        assert_eq!(count, 2);
+        assert_eq!(drain.delivered, 2);
+        assert!(!drain.more_pending);
         assert_eq!(delivered.len(), 2);
         assert_eq!(ring.stats().frames, 2);
         // Ring advanced past the two done descriptors
@@ -1374,13 +1378,13 @@ mod tests {
 
         let mut buffer = [0u8; 256];
         let mut delivered = Vec::new();
-        let count = ring
+        let drain = ring
             .process_isr(&mut buffer, |info, _data| {
                 delivered.push((info.len, info.rate));
             })
             .unwrap();
 
-        assert_eq!(count, 2); // Only the two good frames delivered
+        assert_eq!(drain.delivered, 2); // Only the two good frames delivered
         assert_eq!(delivered.len(), 2);
         assert_eq!(delivered[0], (60, 0x0B));
         assert_eq!(delivered[1], (80, 0x12));
@@ -1416,10 +1420,10 @@ mod tests {
 
         let mut buffer = [0u8; 256];
         let mut count = 0;
-        let processed = irq_ring
+        let drain = irq_ring
             .process_isr(&mut buffer, |_, _| count += 1)
             .unwrap();
-        assert_eq!(processed, 2);
+        assert_eq!(drain.delivered, 2);
         assert_eq!(count, 2);
     }
 
@@ -1638,13 +1642,28 @@ mod tests {
         }
 
         let mut buffer = [0u8; 256];
-        let count = ring.process_isr(&mut buffer, |_, _| {}).unwrap();
-        assert_eq!(count, MAX_ISR_DESCRIPTORS);
+        let drain = ring.process_isr(&mut buffer, |_, _| {}).unwrap();
+        assert_eq!(drain.delivered, MAX_ISR_DESCRIPTORS);
         assert_eq!(
             ring.stats().frames,
             u32::try_from(MAX_ISR_DESCRIPTORS).unwrap()
         );
         assert_eq!(ring.next, MAX_ISR_DESCRIPTORS);
+        // The continuation signal must survive the cap: with the causes
+        // already acknowledged, the 8 remaining descriptors get no further
+        // interrupt, so the caller can only learn about them here.
+        assert!(
+            drain.more_pending,
+            "an exhausted cap with done descriptors left must report more_pending"
+        );
+
+        // A second `process_isr` call is the fallback drain: it picks up
+        // the stranded descriptors and reports the ring empty.
+        let drain = ring.process_isr(&mut buffer, |_, _| {}).unwrap();
+        assert_eq!(drain.delivered, 40 - MAX_ISR_DESCRIPTORS);
+        assert!(!drain.more_pending);
+        assert_eq!(ring.stats().frames, 40);
+        assert_eq!(ring.next, 40);
     }
 
     #[test]
